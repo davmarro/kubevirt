@@ -29,13 +29,17 @@ import (
 )
 
 const (
-	namespaceLabel    = "namespace"
-	nameLabel         = "name"
-	nodeLabel         = "node"
-	monitoringWindow  = 5 * time.Minute
-	monitoringMaxAge  = 2 * time.Minute
-	metricValueFormat = "%.2f"
+	namespaceLabel        = "namespace"
+	nameLabel             = "name"
+	nodeLabel             = "node"
+	monitoringWindow      = 5 * time.Minute
+	monitoringMaxAge      = 2 * time.Minute
+	metricValueFormat     = "%.2f"
+	millisecondsPerSecond = 1000
+	noCompletedOperations = "-"
 )
+
+type diskRates map[string]float64
 
 func vmiRunningOnNode(vmi *v1.VirtualMachineInstance) bool {
 	return vmi != nil && vmi.IsRunning() && vmi.Status.NodeName != ""
@@ -79,4 +83,27 @@ func vmiMetricsWindow(vmi *v1.VirtualMachineInstance, at time.Time) time.Duratio
 		start = migration.EndTimestamp.Time
 	}
 	return at.Sub(start).Truncate(time.Second)
+}
+
+// Require a recent stored sample without depending on one scrape containing the series.
+func rateQuery(selector string, window time.Duration) string {
+	return fmt.Sprintf("rate(%s[%ds]) and present_over_time(%s[%ds])", selector, int64(window.Seconds()), selector, int64(monitoringMaxAge.Seconds()))
+}
+
+func formatRate(rate float64, available bool) string {
+	if !available {
+		return Unavailable
+	}
+	return fmt.Sprintf(metricValueFormat, rate)
+}
+
+func formatPerOperation(amount, operations, scale float64, available bool) string {
+	switch {
+	case !available:
+		return Unavailable
+	case operations <= 0:
+		return noCompletedOperations
+	default:
+		return fmt.Sprintf(metricValueFormat, amount/operations*scale)
+	}
 }

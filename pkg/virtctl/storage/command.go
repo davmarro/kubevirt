@@ -61,6 +61,7 @@ type storageCommand struct {
 	namespace     string
 	prometheusURL string
 	prometheusCA  string
+	hostDevices   map[string]string
 }
 
 type diskInfo struct {
@@ -86,8 +87,9 @@ func NewCommand() *cobra.Command {
 		RunE: storageCommand.run,
 	}
 	inspect.SetUsageTemplate(templates.UsageTemplate())
-	inspect.Flags().StringVar(&storageCommand.prometheusURL, prometheusURLFlag, "", "Prometheus-compatible base URL (required for Domain metrics).")
+	inspect.Flags().StringVar(&storageCommand.prometheusURL, prometheusURLFlag, "", "Prometheus-compatible base URL for monitoring metrics.")
 	inspect.Flags().StringVar(&storageCommand.prometheusCA, prometheusCAFlag, "", "CA certificate file for the monitoring endpoint (default: system trust).")
+	inspect.Flags().StringToStringVar(&storageCommand.hostDevices, hostDeviceFlag, nil, "Explicit VM disk to node-exporter device mappings, e.g. data=vda.")
 	cmd.AddCommand(inspect)
 	return cmd
 }
@@ -97,6 +99,9 @@ func newStorageCommand() *storageCommand {
 }
 
 func (s *storageCommand) run(cmd *cobra.Command, args []string) error {
+	if len(args) == 0 && len(s.hostDevices) > 0 {
+		return fmt.Errorf("--%s requires a VM name", hostDeviceFlag)
+	}
 	var err error
 	s.client, s.namespace, _, err = clientconfig.ClientAndNamespaceFromContext(cmd.Context())
 	if err != nil {
@@ -206,6 +211,9 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 		}
 		rows = append(rows, s.inspectDisk(cmd, volume, claims[disk.Name]))
 	}
+	if err := validateHostDevices(s.hostDevices, rows); err != nil {
+		return err
+	}
 	csi := csiLevel{client: s.client.StorageV1(), events: s.client.CoreV1().Events(s.namespace)}
 	csi.readAttachments(cmd, vmi, rows)
 	sort.Slice(rows, func(i, j int) bool { return rows[i].name < rows[j].name })
@@ -228,6 +236,10 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 		return err
 	}
 	source := newPrometheusSource(s.prometheusURL, s.prometheusCA, s.client.Config)
+	host := hostLevel{source: source, devices: s.hostDevices}
+	if err := host.print(cmd, vmi, rows); err != nil {
+		return err
+	}
 	domain := domainLevel{source: source}
 	guest := guestLevel{source: source, client: s.client}
 	if err := domain.print(cmd, vmi, rows); err != nil {

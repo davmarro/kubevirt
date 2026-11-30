@@ -43,15 +43,12 @@ const (
 	driveLabel               = "drive"
 	bytesPerKiB              = 1024
 	bytesPerMiB              = 1024 * bytesPerKiB
-	millisecondsPerSecond    = 1000
-	noCompletedOperations    = "-"
 )
 
 type domainLevel struct {
 	source *prometheusSource
 }
 
-type diskRates map[string]float64
 type domainRates map[string]diskRates
 
 func (d domainLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disks []diskInfo) error {
@@ -112,8 +109,7 @@ func (d domainLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, 
 
 func domainQuery(metric string, vmi *v1.VirtualMachineInstance, window time.Duration) string {
 	selector := fmt.Sprintf("%s%s{%s,%s!=\"\"}", kubevirtVmiStoragePrefix, metric, vmiMetricSelector(vmi), driveLabel)
-	// Require a recent stored sample without depending on one scrape containing the series.
-	return fmt.Sprintf("rate(%s[%ds]) and present_over_time(%s[%ds])", selector, int64(window.Seconds()), selector, int64(monitoringMaxAge.Seconds()))
+	return rateQuery(selector, window)
 }
 
 func addDomainRates(rates domainRates, vector model.Vector, metric string, vmi *v1.VirtualMachineInstance) error {
@@ -149,35 +145,17 @@ func diskPerformance(rates diskRates) []string {
 
 	totalOps, hasTotalOps := readOps+writeOps, hasReadOps && hasWriteOps
 	return []string{
-		formatDomainRate(readOps, hasReadOps),
-		formatDomainRate(writeOps, hasWriteOps),
-		formatDomainRate(totalOps, hasTotalOps),
-		formatDomainRate(readBytes/bytesPerMiB, hasReadBytes),
-		formatDomainRate(writeBytes/bytesPerMiB, hasWriteBytes),
-		formatDomainPerOperation(readBytes, readOps, 1.0/bytesPerKiB, hasReadBytes && hasReadOps),
-		formatDomainPerOperation(writeBytes, writeOps, 1.0/bytesPerKiB, hasWriteBytes && hasWriteOps),
-		formatDomainPerOperation(readSeconds, readOps, millisecondsPerSecond, hasReadSeconds && hasReadOps),
-		formatDomainPerOperation(writeSeconds, writeOps, millisecondsPerSecond, hasWriteSeconds && hasWriteOps),
-		formatDomainPerOperation(readSeconds+writeSeconds, totalOps, millisecondsPerSecond, hasReadSeconds && hasWriteSeconds && hasTotalOps),
-		formatDomainRate(flushOps, hasFlushOps),
-		formatDomainPerOperation(flushSeconds, flushOps, millisecondsPerSecond, hasFlushSeconds && hasFlushOps),
-	}
-}
-
-func formatDomainRate(rate float64, available bool) string {
-	if !available {
-		return Unavailable
-	}
-	return fmt.Sprintf(metricValueFormat, rate)
-}
-
-func formatDomainPerOperation(amount, operations, scale float64, available bool) string {
-	switch {
-	case !available:
-		return Unavailable
-	case operations <= 0:
-		return noCompletedOperations
-	default:
-		return fmt.Sprintf(metricValueFormat, amount/operations*scale)
+		formatRate(readOps, hasReadOps),
+		formatRate(writeOps, hasWriteOps),
+		formatRate(totalOps, hasTotalOps),
+		formatRate(readBytes/bytesPerMiB, hasReadBytes),
+		formatRate(writeBytes/bytesPerMiB, hasWriteBytes),
+		formatPerOperation(readBytes, readOps, 1.0/bytesPerKiB, hasReadBytes && hasReadOps),
+		formatPerOperation(writeBytes, writeOps, 1.0/bytesPerKiB, hasWriteBytes && hasWriteOps),
+		formatPerOperation(readSeconds, readOps, millisecondsPerSecond, hasReadSeconds && hasReadOps),
+		formatPerOperation(writeSeconds, writeOps, millisecondsPerSecond, hasWriteSeconds && hasWriteOps),
+		formatPerOperation(readSeconds+writeSeconds, totalOps, millisecondsPerSecond, hasReadSeconds && hasWriteSeconds && hasTotalOps),
+		formatRate(flushOps, hasFlushOps),
+		formatPerOperation(flushSeconds, flushOps, millisecondsPerSecond, hasFlushSeconds && hasFlushOps),
 	}
 }

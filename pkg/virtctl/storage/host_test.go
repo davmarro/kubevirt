@@ -1,0 +1,126 @@
+/*
+ * This file is part of the KubeVirt project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * Copyright The KubeVirt Authors.
+ */
+
+package storage
+
+import (
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/prometheus/common/model"
+	corev1 "k8s.io/api/core/v1"
+
+	v1 "kubevirt.io/api/core/v1"
+)
+
+func hostTestSample(value float64) *model.Sample {
+	return &model.Sample{
+		Metric:    model.Metric{deviceLabel: "vda", namespaceLabel: "monitoring", "pod": "node-exporter"},
+		Value:     model.SampleValue(value),
+		Timestamp: model.Now(),
+	}
+}
+
+var _ = Describe("Host device metrics", func() {
+	BeforeEach(mockStorageClient)
+
+	DescribeTable("inspect only explicitly mapped host devices", func(device string, change func(*fixture), expected, warning string, queries int) {
+		f := newFixture()
+		f.hostVectors = map[string]model.Vector{
+			hostReads:          {hostTestSample(4)},
+			hostWrites:         {hostTestSample(2)},
+			hostReadTime:       {hostTestSample(.008)},
+			hostWriteTime:      {hostTestSample(.01)},
+			hostWeightedIOTime: {hostTestSample(.25)},
+		}
+		if change != nil {
+			change(f)
+		}
+
+		args := []string{"inspect", "demo"}
+		if device != "" {
+			args = append(args, "--host-device=data="+device)
+		}
+		out, stderr, err := f.run(args...)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(ContainSubstring("Host storage:"))
+		Expect(out).To(ContainSubstring("Domain performance"))
+		Expect(f.hostQueries).To(HaveLen(queries))
+		if expected == "" {
+			Expect(out).NotTo(ContainSubstring("Host device performance"))
+		} else {
+			Expect(normalizedReportLines(out)).To(ContainElement(expected))
+		}
+		if warning == "" {
+			Expect(stderr).To(BeEmpty())
+		} else {
+			Expect(stderr).To(ContainSubstring(warning))
+		}
+		for _, query := range f.hostQueries {
+			Expect(query).To(ContainSubstring(`device=~"vda",node="worker-a"`))
+			Expect(query).To(ContainSubstring(`device=~"vda",node="",namespace!="",pod!=""`))
+			Expect(query).To(ContainSubstring(`and on (cluster,namespace,pod) kube_pod_info{node="worker-a"}`))
+			Expect(query).To(ContainSubstring("[300s]) and present_over_time("))
+		}
+	},
+		Entry("rates, weighted latency and queue depth", "vda", nil, "data vda 4.00 2.00 6.00 2.00 5.00 3.00 0.25", "", 5),
+		Entry("no device mapping", "", nil, "", "", 0),
+		Entry("local PV without an explicit device mapping", "", func(f *fixture) {
+			f.pv.Spec.PersistentVolumeSource = corev1.PersistentVolumeSource{
+				HostPath: &corev1.HostPathVolumeSource{Path: "/var/local/data"},
+			}
+		}, "", "", 0),
+		Entry("missing write time keeps IOPS and queue depth visible", "vda", func(f *fixture) {
+			delete(f.hostVectors, hostWriteTime)
+		}, "data vda 4.00 2.00 6.00 2.00 unavailable unavailable 0.25", "", 5),
+		Entry("idle device", "vda", func(f *fixture) {
+			for _, samples := range f.hostVectors {
+				samples[0].Value = 0
+			}
+		}, "data vda 0.00 0.00 0.00 - - - 0.00", "", 5),
+		Entry("rates for another device or node", "vda", func(f *fixture) {
+			f.hostVectors[hostReads][0].Metric[nodeLabel] = "worker-b"
+			f.hostVectors[hostWrites][0].Metric[deviceLabel] = "vdb"
+		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable 0.25", "", 5),
+		Entry("duplicate sources are ambiguous", "vda", func(f *fixture) {
+			f.hostVectors[hostReads] = append(f.hostVectors[hostReads], hostTestSample(8))
+		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "ambiguous monitoring rate", 1),
+		Entry("rates from different exporter targets are not combined", "vda", func(f *fixture) {
+			f.hostVectors[hostReadTime][0].Metric["pod"] = "another-exporter"
+		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "different node-exporter targets", 3),
+		Entry("node-exporter rates missing", "vda", func(f *fixture) {
+			f.hostVectors = nil
+		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "no recent node-exporter device rates", 5),
+		Entry("stopped VM", "vda", func(f *fixture) {
+			f.vmi = nil
+		}, "Host device performance: unavailable (VMI is not running on a node).", "", 0),
+		Entry("migration in progress", "vda", func(f *fixture) {
+			f.vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{}
+		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "migration is in progress", 0),
+	)
+
+	DescribeTable("reject incomplete host device mappings", func(args []string, expected string) {
+		f := newFixture()
+		_, _, err := f.run(args...)
+		Expect(err).To(MatchError(ContainSubstring(expected)))
+		Expect(f.hostQueries).To(BeEmpty())
+	},
+		Entry("missing VM argument", []string{"inspect", "--host-device=data=vda"}, "requires a VM name"),
+		Entry("unknown disk alias", []string{"inspect", "demo", "--host-device=other=vda"}, "is not configured on the VM"),
+		Entry("empty device", []string{"inspect", "demo", "--host-device=data="}, "requires a device for disk"),
+	)
+})

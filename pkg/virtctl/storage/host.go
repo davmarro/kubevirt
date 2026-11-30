@@ -1,0 +1,192 @@
+/*
+ * This file is part of the KubeVirt project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * Copyright The KubeVirt Authors.
+ */
+
+package storage
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"maps"
+	"regexp"
+	"slices"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/prometheus/common/model"
+	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
+	v1 "kubevirt.io/api/core/v1"
+)
+
+const (
+	hostDeviceFlag     = "host-device"
+	deviceLabel        = "device"
+	hostReads          = "node_disk_reads_completed_total"
+	hostWrites         = "node_disk_writes_completed_total"
+	hostReadTime       = "node_disk_read_time_seconds_total"
+	hostWriteTime      = "node_disk_write_time_seconds_total"
+	hostWeightedIOTime = "node_disk_io_time_weighted_seconds_total"
+)
+
+type hostLevel struct {
+	source  *prometheusSource
+	devices map[string]string
+}
+
+func pvHostPath(pv *corev1.PersistentVolume) string {
+	switch {
+	case pv.Spec.HostPath != nil:
+		return pv.Spec.HostPath.Path
+	case pv.Spec.Local != nil:
+		return pv.Spec.Local.Path
+	default:
+		return ""
+	}
+}
+
+func printHostStorage(w io.Writer, disks []diskInfo) {
+	fmt.Fprintln(w, "\nHost storage:\nDISK\tHOST PATH")
+	for _, disk := range disks {
+		fmt.Fprintf(w, "%s\t%s\n", disk.name, present(disk.hostPath, "-"))
+	}
+}
+
+func validateHostDevices(devices map[string]string, disks []diskInfo) error {
+	for _, name := range slices.Sorted(maps.Keys(devices)) {
+		if !slices.ContainsFunc(disks, func(disk diskInfo) bool { return disk.name == name }) {
+			return fmt.Errorf("--%s names disk %q, which is not configured on the VM", hostDeviceFlag, name)
+		}
+		if strings.TrimSpace(devices[name]) == "" {
+			return fmt.Errorf("--%s requires a device for disk %q", hostDeviceFlag, name)
+		}
+	}
+	return nil
+}
+
+func (h hostLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disks []diskInfo) error {
+	if len(h.devices) == 0 {
+		return nil
+	}
+	if !vmiRunningOnNode(vmi) {
+		cmd.Println("\nHost device performance: unavailable (VMI is not running on a node).")
+		return nil
+	}
+
+	at := time.Now()
+	window := vmiMetricsWindow(vmi, at)
+	rates, err := h.query(cmd.Context(), vmi, at, window)
+	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+	if err != nil {
+		if cmd.Context().Err() != nil {
+			return cmd.Context().Err()
+		}
+		cmd.PrintErrf("Warning: Host device metrics unavailable: %v\n", err)
+		fmt.Fprintln(w, "\nHost device performance: unavailable")
+	} else {
+		fmt.Fprintf(w, "\nHost device performance (whole device on %s, lookback %s, evaluated at %s):\n", vmi.Status.NodeName, window, at.UTC().Format(time.RFC3339))
+	}
+	fmt.Fprintln(w, "DISK\tDEVICE\tREAD IOPS\tWRITE IOPS\tTOTAL IOPS\tREAD LATENCY ms\tWRITE LATENCY ms\tTOTAL LATENCY ms\tAVG QUEUE DEPTH")
+	for _, disk := range disks {
+		if device, ok := h.devices[disk.name]; ok {
+			fmt.Fprintf(w, "%s\t%s\t%s\n", disk.name, device, strings.Join(hostDiskPerformance(rates[device]), "\t"))
+		}
+	}
+	return w.Flush()
+}
+
+func (h hostLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, at time.Time, window time.Duration) (map[string]diskRates, error) {
+	if err := checkMetricMigration(vmi); err != nil {
+		return nil, err
+	}
+	if window < time.Second {
+		return nil, fmt.Errorf("the current VMI running period has insufficient metric history")
+	}
+	ctx, cancel := context.WithTimeout(ctx, monitoringTimeout)
+	defer cancel()
+
+	devices := map[string]bool{}
+	for _, device := range h.devices {
+		devices[device] = true
+	}
+	patterns := slices.Sorted(maps.Keys(devices))
+	for i := range patterns {
+		patterns[i] = regexp.QuoteMeta(patterns[i])
+	}
+	devicePattern := strings.Join(patterns, "|")
+	sources := map[string]model.Metric{}
+	rates := map[string]diskRates{}
+	for _, metric := range []string{hostReads, hostWrites, hostReadTime, hostWriteTime, hostWeightedIOTime} {
+		query := hostDeviceQuery(metric, devicePattern, vmi.Status.NodeName, window)
+		vector, err := h.source.queryVector(ctx, metric, query, at)
+		if err != nil {
+			return nil, err
+		}
+		for _, sample := range vector {
+			if sample == nil || !validMetricSample(sample) {
+				return nil, fmt.Errorf("invalid monitoring rate %s", metric)
+			}
+			device := string(sample.Metric[deviceLabel])
+			node := string(sample.Metric[nodeLabel])
+			if !devices[device] || (node != "" && node != vmi.Status.NodeName) {
+				continue
+			}
+			if _, duplicate := rates[device][metric]; duplicate {
+				return nil, fmt.Errorf("ambiguous monitoring rate %s for device %s", metric, device)
+			}
+			if previous := sources[device]; previous != nil && !previous.Equal(sample.Metric) {
+				return nil, fmt.Errorf("monitoring rates for device %s have different node-exporter targets", device)
+			}
+			if rates[device] == nil {
+				rates[device] = diskRates{}
+				sources[device] = sample.Metric
+			}
+			rates[device][metric] = float64(sample.Value)
+		}
+	}
+	if len(rates) == 0 {
+		return nil, fmt.Errorf("no recent node-exporter device rates on node %s", vmi.Status.NodeName)
+	}
+	return rates, nil
+}
+
+func hostDeviceQuery(metric, devices, node string, window time.Duration) string {
+	byNode := fmt.Sprintf(`%s{device=~%q,node=%q}`, metric, devices, node)
+	// Exporters without a node label can be associated through their scrape pod.
+	byPod := fmt.Sprintf(`%s{device=~%q,node="",namespace!="",pod!=""}`, metric, devices)
+	return fmt.Sprintf(`(%s) or ((%s) and on (cluster,namespace,pod) kube_pod_info{node=%q})`, rateQuery(byNode, window), rateQuery(byPod, window), node)
+}
+
+func hostDiskPerformance(rates diskRates) []string {
+	reads, hasReads := rates[hostReads]
+	writes, hasWrites := rates[hostWrites]
+	readTime, hasReadTime := rates[hostReadTime]
+	writeTime, hasWriteTime := rates[hostWriteTime]
+	queueDepth, hasQueueDepth := rates[hostWeightedIOTime]
+	total, hasTotal := reads+writes, hasReads && hasWrites
+	return []string{
+		formatRate(reads, hasReads),
+		formatRate(writes, hasWrites),
+		formatRate(total, hasTotal),
+		formatPerOperation(readTime, reads, millisecondsPerSecond, hasReadTime && hasReads),
+		formatPerOperation(writeTime, writes, millisecondsPerSecond, hasWriteTime && hasWrites),
+		formatPerOperation(readTime+writeTime, total, millisecondsPerSecond, hasReadTime && hasWriteTime && hasTotal),
+		formatRate(queueDepth, hasQueueDepth),
+	}
+}

@@ -73,6 +73,8 @@ type fixture struct {
 	attachmentLists int
 	coreExtras      []runtime.Object
 	eventLists      int
+	hostVectors     map[string]model.Vector
+	hostQueries     []string
 }
 
 func newFixture() *fixture {
@@ -155,7 +157,19 @@ func (f *fixture) run(args ...string) (string, string, error) {
 			fmt.Fprint(w, f.monitorBody)
 			return
 		}
-		if strings.Contains(r.FormValue("query"), "kubevirt_vmi_filesystem_") {
+		query := r.FormValue("query")
+		if strings.Contains(query, "node_disk_") {
+			f.hostQueries = append(f.hostQueries, query)
+			for metric, vector := range f.hostVectors {
+				if strings.Contains(query, metric+"{") {
+					writeVector(w, vector)
+					return
+				}
+			}
+			writeVector(w, model.Vector{})
+			return
+		}
+		if strings.Contains(query, "kubevirt_vmi_filesystem_") {
 			writeFilesystems(w, r, f.filesystems)
 			return
 		}
