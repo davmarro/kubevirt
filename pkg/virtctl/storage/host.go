@@ -48,6 +48,8 @@ const (
 	hostDiscards         = "node_disk_discards_completed_total"
 	hostDiscardTime      = "node_disk_discard_time_seconds_total"
 	hostDiscardSectors   = "node_disk_discarded_sectors_total"
+	hostFlushes          = "node_disk_flush_requests_total"
+	hostFlushTime        = "node_disk_flush_requests_time_seconds_total"
 	diskStatsSectorBytes = 512
 )
 
@@ -108,7 +110,7 @@ func (h hostLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, dis
 	} else {
 		fmt.Fprintf(w, "\nHost device performance (whole device on %s, lookback %s, evaluated at %s):\n", vmi.Status.NodeName, window, at.UTC().Format(time.RFC3339))
 	}
-	fmt.Fprintln(w, "DISK\tDEVICE\tREAD IOPS\tWRITE IOPS\tTOTAL IOPS\tREAD MiB/s\tWRITE MiB/s\tREAD KiB/op\tWRITE KiB/op\tREAD LATENCY ms\tWRITE LATENCY ms\tTOTAL LATENCY ms\tAVG QUEUE DEPTH\tDISCARD OPS/s\tDISCARD LATENCY ms\tDISCARDED MiB")
+	fmt.Fprintln(w, "DISK\tDEVICE\tREAD IOPS\tWRITE IOPS\tTOTAL IOPS\tREAD MiB/s\tWRITE MiB/s\tREAD KiB/op\tWRITE KiB/op\tREAD LATENCY ms\tWRITE LATENCY ms\tTOTAL LATENCY ms\tAVG QUEUE DEPTH\tDISCARD OPS/s\tDISCARD LATENCY ms\tDISCARDED MiB\tFLUSH OPS/s\tFLUSH LATENCY ms")
 	for _, disk := range disks {
 		if device, ok := h.devices[disk.name]; ok {
 			fmt.Fprintf(w, "%s\t%s\t%s\n", disk.name, device, strings.Join(hostDiskPerformance(rates[device], window), "\t"))
@@ -138,7 +140,10 @@ func (h hostLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, at
 	devicePattern := strings.Join(patterns, "|")
 	sources := map[string]model.Metric{}
 	rates := map[string]diskRates{}
-	for _, metric := range []string{hostReads, hostWrites, hostReadTime, hostWriteTime, hostWeightedIOTime, hostReadBytes, hostWrittenBytes, hostDiscards, hostDiscardTime, hostDiscardSectors} {
+	for _, metric := range []string{
+		hostReads, hostWrites, hostReadTime, hostWriteTime, hostWeightedIOTime, hostReadBytes, hostWrittenBytes,
+		hostDiscards, hostDiscardTime, hostDiscardSectors, hostFlushes, hostFlushTime,
+	} {
 		query := hostDeviceQuery(metric, devicePattern, vmi.Status.NodeName, window)
 		vector, err := h.source.queryVector(ctx, metric, query, at)
 		if err != nil {
@@ -190,6 +195,8 @@ func hostDiskPerformance(rates diskRates, window time.Duration) []string {
 	discards, hasDiscards := rates[hostDiscards]
 	discardTime, hasDiscardTime := rates[hostDiscardTime]
 	discardSectors, hasDiscardSectors := rates[hostDiscardSectors]
+	flushes, hasFlushes := rates[hostFlushes]
+	flushTime, hasFlushTime := rates[hostFlushTime]
 	total, hasTotal := reads+writes, hasReads && hasWrites
 	return []string{
 		formatRate(reads, hasReads),
@@ -206,5 +213,7 @@ func hostDiskPerformance(rates diskRates, window time.Duration) []string {
 		formatRate(discards, hasDiscards),
 		formatPerOperation(discardTime, discards, millisecondsPerSecond, hasDiscardTime && hasDiscards),
 		formatRate(discardSectors*window.Seconds()*diskStatsSectorBytes/bytesPerMiB, hasDiscardSectors),
+		formatRate(flushes, hasFlushes),
+		formatPerOperation(flushTime, flushes, millisecondsPerSecond, hasFlushTime && hasFlushes),
 	}
 }
