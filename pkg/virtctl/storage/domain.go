@@ -41,8 +41,6 @@ const (
 	FlushTimesSeconds        = "flush_times_seconds_total"
 	kubevirtVmiStoragePrefix = "kubevirt_vmi_storage_"
 	driveLabel               = "drive"
-	bytesPerKiB              = 1024
-	bytesPerMiB              = 1024 * bytesPerKiB
 )
 
 type domainLevel struct {

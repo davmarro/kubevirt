@@ -46,6 +46,8 @@ var _ = Describe("Host device metrics", func() {
 			hostReadTime:       {hostTestSample(.008)},
 			hostWriteTime:      {hostTestSample(.01)},
 			hostWeightedIOTime: {hostTestSample(.25)},
+			hostReadBytes:      {hostTestSample(bytesPerMiB)},
+			hostWrittenBytes:   {hostTestSample(2 * bytesPerMiB)},
 		}
 		if change != nil {
 			change(f)
@@ -70,6 +72,9 @@ var _ = Describe("Host device metrics", func() {
 		} else {
 			Expect(stderr).To(ContainSubstring(warning))
 		}
+		if queries > 0 {
+			Expect(normalizedReportLines(out)).To(ContainElement("DISK DEVICE READ IOPS WRITE IOPS TOTAL IOPS READ MiB/s WRITE MiB/s READ KiB/op WRITE KiB/op READ LATENCY ms WRITE LATENCY ms TOTAL LATENCY ms AVG QUEUE DEPTH"))
+		}
 		for _, query := range f.hostQueries {
 			Expect(query).To(ContainSubstring(`device=~"vda",node="worker-a"`))
 			Expect(query).To(ContainSubstring(`device=~"vda",node="",namespace!="",pod!=""`))
@@ -77,7 +82,7 @@ var _ = Describe("Host device metrics", func() {
 			Expect(query).To(ContainSubstring("[300s]) and present_over_time("))
 		}
 	},
-		Entry("rates, weighted latency and queue depth", "vda", nil, "data vda 4.00 2.00 6.00 2.00 5.00 3.00 0.25", "", 5),
+		Entry("throughput, request size, rates, latency and queue depth", "vda", nil, "data vda 4.00 2.00 6.00 1.00 2.00 256.00 1024.00 2.00 5.00 3.00 0.25", "", 7),
 		Entry("no device mapping", "", nil, "", "", 0),
 		Entry("local PV without an explicit device mapping", "", func(f *fixture) {
 			f.pv.Spec.PersistentVolumeSource = corev1.PersistentVolumeSource{
@@ -86,31 +91,34 @@ var _ = Describe("Host device metrics", func() {
 		}, "", "", 0),
 		Entry("missing write time keeps IOPS and queue depth visible", "vda", func(f *fixture) {
 			delete(f.hostVectors, hostWriteTime)
-		}, "data vda 4.00 2.00 6.00 2.00 unavailable unavailable 0.25", "", 5),
+		}, "data vda 4.00 2.00 6.00 1.00 2.00 256.00 1024.00 2.00 unavailable unavailable 0.25", "", 7),
+		Entry("missing write bytes keeps write IOPS and latency visible", "vda", func(f *fixture) {
+			delete(f.hostVectors, hostWrittenBytes)
+		}, "data vda 4.00 2.00 6.00 1.00 unavailable 256.00 unavailable 2.00 5.00 3.00 0.25", "", 7),
 		Entry("idle device", "vda", func(f *fixture) {
 			for _, samples := range f.hostVectors {
 				samples[0].Value = 0
 			}
-		}, "data vda 0.00 0.00 0.00 - - - 0.00", "", 5),
+		}, "data vda 0.00 0.00 0.00 0.00 0.00 - - - - - 0.00", "", 7),
 		Entry("rates for another device or node", "vda", func(f *fixture) {
 			f.hostVectors[hostReads][0].Metric[nodeLabel] = "worker-b"
 			f.hostVectors[hostWrites][0].Metric[deviceLabel] = "vdb"
-		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable 0.25", "", 5),
+		}, "data vda unavailable unavailable unavailable 1.00 2.00 unavailable unavailable unavailable unavailable unavailable 0.25", "", 7),
 		Entry("duplicate sources are ambiguous", "vda", func(f *fixture) {
 			f.hostVectors[hostReads] = append(f.hostVectors[hostReads], hostTestSample(8))
-		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "ambiguous monitoring rate", 1),
+		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "ambiguous monitoring rate", 1),
 		Entry("rates from different exporter targets are not combined", "vda", func(f *fixture) {
 			f.hostVectors[hostReadTime][0].Metric["pod"] = "another-exporter"
-		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "different node-exporter targets", 3),
+		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "different node-exporter targets", 3),
 		Entry("node-exporter rates missing", "vda", func(f *fixture) {
 			f.hostVectors = nil
-		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "no recent node-exporter device rates", 5),
+		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "no recent node-exporter device rates", 7),
 		Entry("stopped VM", "vda", func(f *fixture) {
 			f.vmi = nil
 		}, "Host device performance: unavailable (VMI is not running on a node).", "", 0),
 		Entry("migration in progress", "vda", func(f *fixture) {
 			f.vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{}
-		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "migration is in progress", 0),
+		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "migration is in progress", 0),
 	)
 
 	DescribeTable("reject incomplete host device mappings", func(args []string, expected string) {

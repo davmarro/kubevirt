@@ -35,6 +35,8 @@ const (
 	monitoringWindow      = 5 * time.Minute
 	monitoringMaxAge      = 2 * time.Minute
 	metricValueFormat     = "%.2f"
+	bytesPerKiB           = 1024
+	bytesPerMiB           = 1024 * bytesPerKiB
 	millisecondsPerSecond = 1000
 	noCompletedOperations = "-"
 )
