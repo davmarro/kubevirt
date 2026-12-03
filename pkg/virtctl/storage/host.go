@@ -36,15 +36,19 @@ import (
 )
 
 const (
-	hostDeviceFlag     = "host-device"
-	deviceLabel        = "device"
-	hostReads          = "node_disk_reads_completed_total"
-	hostWrites         = "node_disk_writes_completed_total"
-	hostReadTime       = "node_disk_read_time_seconds_total"
-	hostWriteTime      = "node_disk_write_time_seconds_total"
-	hostWeightedIOTime = "node_disk_io_time_weighted_seconds_total"
-	hostReadBytes      = "node_disk_read_bytes_total"
-	hostWrittenBytes   = "node_disk_written_bytes_total"
+	hostDeviceFlag       = "host-device"
+	deviceLabel          = "device"
+	hostReads            = "node_disk_reads_completed_total"
+	hostWrites           = "node_disk_writes_completed_total"
+	hostReadTime         = "node_disk_read_time_seconds_total"
+	hostWriteTime        = "node_disk_write_time_seconds_total"
+	hostWeightedIOTime   = "node_disk_io_time_weighted_seconds_total"
+	hostReadBytes        = "node_disk_read_bytes_total"
+	hostWrittenBytes     = "node_disk_written_bytes_total"
+	hostDiscards         = "node_disk_discards_completed_total"
+	hostDiscardTime      = "node_disk_discard_time_seconds_total"
+	hostDiscardSectors   = "node_disk_discarded_sectors_total"
+	diskStatsSectorBytes = 512
 )
 
 type hostLevel struct {
@@ -104,10 +108,10 @@ func (h hostLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, dis
 	} else {
 		fmt.Fprintf(w, "\nHost device performance (whole device on %s, lookback %s, evaluated at %s):\n", vmi.Status.NodeName, window, at.UTC().Format(time.RFC3339))
 	}
-	fmt.Fprintln(w, "DISK\tDEVICE\tREAD IOPS\tWRITE IOPS\tTOTAL IOPS\tREAD MiB/s\tWRITE MiB/s\tREAD KiB/op\tWRITE KiB/op\tREAD LATENCY ms\tWRITE LATENCY ms\tTOTAL LATENCY ms\tAVG QUEUE DEPTH")
+	fmt.Fprintln(w, "DISK\tDEVICE\tREAD IOPS\tWRITE IOPS\tTOTAL IOPS\tREAD MiB/s\tWRITE MiB/s\tREAD KiB/op\tWRITE KiB/op\tREAD LATENCY ms\tWRITE LATENCY ms\tTOTAL LATENCY ms\tAVG QUEUE DEPTH\tDISCARD OPS/s\tDISCARD LATENCY ms\tDISCARDED MiB")
 	for _, disk := range disks {
 		if device, ok := h.devices[disk.name]; ok {
-			fmt.Fprintf(w, "%s\t%s\t%s\n", disk.name, device, strings.Join(hostDiskPerformance(rates[device]), "\t"))
+			fmt.Fprintf(w, "%s\t%s\t%s\n", disk.name, device, strings.Join(hostDiskPerformance(rates[device], window), "\t"))
 		}
 	}
 	return w.Flush()
@@ -134,7 +138,7 @@ func (h hostLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, at
 	devicePattern := strings.Join(patterns, "|")
 	sources := map[string]model.Metric{}
 	rates := map[string]diskRates{}
-	for _, metric := range []string{hostReads, hostWrites, hostReadTime, hostWriteTime, hostWeightedIOTime, hostReadBytes, hostWrittenBytes} {
+	for _, metric := range []string{hostReads, hostWrites, hostReadTime, hostWriteTime, hostWeightedIOTime, hostReadBytes, hostWrittenBytes, hostDiscards, hostDiscardTime, hostDiscardSectors} {
 		query := hostDeviceQuery(metric, devicePattern, vmi.Status.NodeName, window)
 		vector, err := h.source.queryVector(ctx, metric, query, at)
 		if err != nil {
@@ -175,7 +179,7 @@ func hostDeviceQuery(metric, devices, node string, window time.Duration) string 
 	return fmt.Sprintf(`(%s) or ((%s) and on (cluster,namespace,pod) kube_pod_info{node=%q})`, rateQuery(byNode, window), rateQuery(byPod, window), node)
 }
 
-func hostDiskPerformance(rates diskRates) []string {
+func hostDiskPerformance(rates diskRates, window time.Duration) []string {
 	reads, hasReads := rates[hostReads]
 	writes, hasWrites := rates[hostWrites]
 	readBytes, hasReadBytes := rates[hostReadBytes]
@@ -183,6 +187,9 @@ func hostDiskPerformance(rates diskRates) []string {
 	readTime, hasReadTime := rates[hostReadTime]
 	writeTime, hasWriteTime := rates[hostWriteTime]
 	queueDepth, hasQueueDepth := rates[hostWeightedIOTime]
+	discards, hasDiscards := rates[hostDiscards]
+	discardTime, hasDiscardTime := rates[hostDiscardTime]
+	discardSectors, hasDiscardSectors := rates[hostDiscardSectors]
 	total, hasTotal := reads+writes, hasReads && hasWrites
 	return []string{
 		formatRate(reads, hasReads),
@@ -196,5 +203,8 @@ func hostDiskPerformance(rates diskRates) []string {
 		formatPerOperation(writeTime, writes, millisecondsPerSecond, hasWriteTime && hasWrites),
 		formatPerOperation(readTime+writeTime, total, millisecondsPerSecond, hasReadTime && hasWriteTime && hasTotal),
 		formatRate(queueDepth, hasQueueDepth),
+		formatRate(discards, hasDiscards),
+		formatPerOperation(discardTime, discards, millisecondsPerSecond, hasDiscardTime && hasDiscards),
+		formatRate(discardSectors*window.Seconds()*diskStatsSectorBytes/bytesPerMiB, hasDiscardSectors),
 	}
 }
