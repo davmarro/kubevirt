@@ -60,6 +60,10 @@ type hostLevel struct {
 	devices map[string]string
 }
 
+type hostDeviceReport struct {
+	readWrite, activity, discardFlush [][]string
+}
+
 func pvHostPath(pv *corev1.PersistentVolume) string {
 	switch {
 	case pv.Spec.HostPath != nil:
@@ -110,14 +114,15 @@ func (h hostLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, dis
 		cmd.PrintErrf("Warning: Host device metrics unavailable: %v\n", err)
 		fmt.Fprintln(w, "\nHost device performance: unavailable")
 	} else {
-		fmt.Fprintf(w, "\nHost device performance (whole device on %s, lookback %s, evaluated at %s):\n", vmi.Status.NodeName, window, at.UTC().Format(time.RFC3339))
+		fmt.Fprintf(w, "\nHost device performance (whole device on %s):\nLookback %s, evaluated at %s\n", vmi.Status.NodeName, window, at.UTC().Format(time.RFC3339))
 	}
-	fmt.Fprintln(w, "DISK\tDEVICE\tREAD IOPS\tWRITE IOPS\tTOTAL IOPS\tREAD MiB/s\tWRITE MiB/s\tREAD KiB/op\tWRITE KiB/op\tREAD LATENCY ms\tWRITE LATENCY ms\tTOTAL LATENCY ms\tIN-FLIGHT I/O\tAVG QUEUE DEPTH\tBUSY TIME %\tDISCARD OPS/s\tDISCARD LATENCY ms\tDISCARDED MiB\tFLUSH OPS/s\tFLUSH LATENCY ms")
+	var report hostDeviceReport
 	for _, disk := range disks {
 		if device, ok := h.devices[disk.name]; ok {
-			fmt.Fprintf(w, "%s\t%s\t%s\n", disk.name, device, strings.Join(hostDiskPerformance(rates[device], window), "\t"))
+			report.addDisk(disk.name, device, rates[device], window)
 		}
 	}
+	report.print(w)
 	return w.Flush()
 }
 
@@ -194,7 +199,7 @@ func hostDeviceQuery(metric, devices, node string, window time.Duration) string 
 	return fmt.Sprintf(`(%s) or ((%s) and on (cluster,namespace,pod) kube_pod_info{node=%q})`, query(byNode), query(byPod), node)
 }
 
-func hostDiskPerformance(rates diskRates, window time.Duration) []string {
+func (r *hostDeviceReport) addDisk(disk, device string, rates diskRates, window time.Duration) {
 	reads, hasReads := rates[hostReads]
 	writes, hasWrites := rates[hostWrites]
 	readBytes, hasReadBytes := rates[hostReadBytes]
@@ -213,24 +218,47 @@ func hostDiskPerformance(rates diskRates, window time.Duration) []string {
 	if operations, available := rates[hostInFlightIO]; available {
 		inFlight = fmt.Sprintf("%.0f", operations)
 	}
-	return []string{
-		formatRate(reads, hasReads),
-		formatRate(writes, hasWrites),
-		formatRate(total, hasTotal),
-		formatRate(readBytes/bytesPerMiB, hasReadBytes),
-		formatRate(writtenBytes/bytesPerMiB, hasWrittenBytes),
-		formatPerOperation(readBytes, reads, 1.0/bytesPerKiB, hasReadBytes && hasReads),
-		formatPerOperation(writtenBytes, writes, 1.0/bytesPerKiB, hasWrittenBytes && hasWrites),
-		formatPerOperation(readTime, reads, millisecondsPerSecond, hasReadTime && hasReads),
-		formatPerOperation(writeTime, writes, millisecondsPerSecond, hasWriteTime && hasWrites),
-		formatPerOperation(readTime+writeTime, total, millisecondsPerSecond, hasReadTime && hasWriteTime && hasTotal),
-		inFlight,
-		formatRate(queueDepth, hasQueueDepth),
-		formatRate(busyTime*100, hasBusyTime),
-		formatRate(discards, hasDiscards),
-		formatPerOperation(discardTime, discards, millisecondsPerSecond, hasDiscardTime && hasDiscards),
-		formatRate(discardSectors*window.Seconds()*diskStatsSectorBytes/bytesPerMiB, hasDiscardSectors),
-		formatRate(flushes, hasFlushes),
-		formatPerOperation(flushTime, flushes, millisecondsPerSecond, hasFlushTime && hasFlushes),
+	r.readWrite = append(r.readWrite,
+		[]string{disk, device, "read",
+			formatRate(reads, hasReads), formatRate(readBytes/bytesPerMiB, hasReadBytes),
+			formatPerOperation(readBytes, reads, 1.0/bytesPerKiB, hasReadBytes && hasReads),
+			formatPerOperation(readTime, reads, millisecondsPerSecond, hasReadTime && hasReads),
+		},
+		[]string{"", "", "write",
+			formatRate(writes, hasWrites), formatRate(writtenBytes/bytesPerMiB, hasWrittenBytes),
+			formatPerOperation(writtenBytes, writes, 1.0/bytesPerKiB, hasWrittenBytes && hasWrites),
+			formatPerOperation(writeTime, writes, millisecondsPerSecond, hasWriteTime && hasWrites),
+		},
+		[]string{"", "", "total", formatRate(total, hasTotal), "", "",
+			formatPerOperation(readTime+writeTime, total, millisecondsPerSecond, hasReadTime && hasWriteTime && hasTotal),
+		},
+	)
+	r.activity = append(r.activity, []string{disk, device, inFlight,
+		formatRate(queueDepth, hasQueueDepth), formatRate(busyTime*100, hasBusyTime),
+	})
+	r.discardFlush = append(r.discardFlush,
+		[]string{disk, device, "discard", formatRate(discards, hasDiscards),
+			formatPerOperation(discardTime, discards, millisecondsPerSecond, hasDiscardTime && hasDiscards),
+			formatRate(discardSectors*window.Seconds()*diskStatsSectorBytes/bytesPerMiB, hasDiscardSectors),
+		},
+		[]string{"", "", "flush", formatRate(flushes, hasFlushes),
+			formatPerOperation(flushTime, flushes, millisecondsPerSecond, hasFlushTime && hasFlushes), "",
+		},
+	)
+}
+
+func (r hostDeviceReport) print(w io.Writer) {
+	for _, table := range []struct {
+		title, columns string
+		rows           [][]string
+	}{
+		{"Read/write", "DISK\tDEVICE\tOPERATION\tIOPS\tMiB/s\tKiB/op\tLATENCY ms", r.readWrite},
+		{"Device activity", "DISK\tDEVICE\tIN-FLIGHT I/O\tAVG QUEUE DEPTH\tBUSY TIME %", r.activity},
+		{"Discard and flush", "DISK\tDEVICE\tOPERATION\tOPS/s\tLATENCY ms\tDISCARDED MiB", r.discardFlush},
+	} {
+		fmt.Fprintf(w, "\n%s\n%s\n", table.title, table.columns)
+		for _, row := range table.rows {
+			fmt.Fprintln(w, strings.Join(row, "\t"))
+		}
 	}
 }

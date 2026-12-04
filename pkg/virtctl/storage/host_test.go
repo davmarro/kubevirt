@@ -37,8 +37,36 @@ func hostTestSample(value float64) *model.Sample {
 	}
 }
 
+func expectedHostTables(read, write, total, activity, discard, flush string) string {
+	return strings.Join([]string{
+		"Read/write",
+		"DISK DEVICE OPERATION IOPS MiB/s KiB/op LATENCY ms",
+		"data vda read " + read,
+		"write " + write,
+		"total " + total,
+		"",
+		"Device activity",
+		"DISK DEVICE IN-FLIGHT I/O AVG QUEUE DEPTH BUSY TIME %",
+		"data vda " + activity,
+		"",
+		"Discard and flush",
+		"DISK DEVICE OPERATION OPS/s LATENCY ms DISCARDED MiB",
+		"data vda discard " + discard,
+		"flush " + flush,
+	}, "\n")
+}
+
 var _ = Describe("Host device metrics", func() {
 	BeforeEach(mockStorageClient)
+
+	unavailableHostReport := expectedHostTables(
+		"unavailable unavailable unavailable unavailable",
+		"unavailable unavailable unavailable unavailable",
+		"unavailable unavailable",
+		"unavailable unavailable unavailable",
+		"unavailable unavailable unavailable",
+		"unavailable unavailable",
+	)
 
 	DescribeTable("inspect only explicitly mapped host devices", func(device string, change func(*fixture), expected, warning string, queries int) {
 		f := newFixture()
@@ -75,15 +103,18 @@ var _ = Describe("Host device metrics", func() {
 		if expected == "" {
 			Expect(out).NotTo(ContainSubstring("Host device performance"))
 		} else {
-			Expect(normalizedReportLines(out)).To(ContainElement(expected))
+			Expect(strings.Join(normalizedReportLines(out), "\n")).To(ContainSubstring(expected))
 		}
 		if warning == "" {
 			Expect(stderr).To(BeEmpty())
 		} else {
 			Expect(stderr).To(ContainSubstring(warning))
 		}
-		if queries > 0 {
-			Expect(normalizedReportLines(out)).To(ContainElement("DISK DEVICE READ IOPS WRITE IOPS TOTAL IOPS READ MiB/s WRITE MiB/s READ KiB/op WRITE KiB/op READ LATENCY ms WRITE LATENCY ms TOTAL LATENCY ms IN-FLIGHT I/O AVG QUEUE DEPTH BUSY TIME % DISCARD OPS/s DISCARD LATENCY ms DISCARDED MiB FLUSH OPS/s FLUSH LATENCY ms"))
+		if _, hostTables, found := strings.Cut(out, "\nRead/write\n"); found {
+			hostTables, _, _ = strings.Cut(hostTables, "\nDomain performance")
+			for _, line := range strings.Split(hostTables, "\n") {
+				Expect(len(line)).To(BeNumerically("<=", 80), "line wraps in an 80-column terminal: %s", line)
+			}
 		}
 		for _, query := range f.hostQueries {
 			Expect(query).To(ContainSubstring(`device=~"vda",node="worker-a"`))
@@ -98,7 +129,7 @@ var _ = Describe("Host device metrics", func() {
 			}
 		}
 	},
-		Entry("performance with activity including discard and flush", "vda", nil, "data vda 4.00 2.00 6.00 1.00 2.00 256.00 1024.00 2.00 5.00 3.00 3 0.25 12.50 2.00 6.00 150.00 0.50 3.50", "", 14),
+		Entry("performance with activity including discard and flush", "vda", nil, expectedHostTables("4.00 1.00 256.00 2.00", "2.00 2.00 1024.00 5.00", "6.00 3.00", "3 0.25 12.50", "2.00 6.00 150.00", "0.50 3.50"), "", 14),
 		Entry("no device mapping", "", nil, "", "", 0),
 		Entry("local PV without an explicit device mapping", "", func(f *fixture) {
 			f.pv.Spec.PersistentVolumeSource = corev1.PersistentVolumeSource{
@@ -107,53 +138,53 @@ var _ = Describe("Host device metrics", func() {
 		}, "", "", 0),
 		Entry("missing write time keeps IOPS and queue depth visible", "vda", func(f *fixture) {
 			delete(f.hostVectors, hostWriteTime)
-		}, "data vda 4.00 2.00 6.00 1.00 2.00 256.00 1024.00 2.00 unavailable unavailable 3 0.25 12.50 2.00 6.00 150.00 0.50 3.50", "", 14),
+		}, expectedHostTables("4.00 1.00 256.00 2.00", "2.00 2.00 1024.00 unavailable", "6.00 unavailable", "3 0.25 12.50", "2.00 6.00 150.00", "0.50 3.50"), "", 14),
 		Entry("missing write bytes keeps write IOPS and latency visible", "vda", func(f *fixture) {
 			delete(f.hostVectors, hostWrittenBytes)
-		}, "data vda 4.00 2.00 6.00 1.00 unavailable 256.00 unavailable 2.00 5.00 3.00 3 0.25 12.50 2.00 6.00 150.00 0.50 3.50", "", 14),
+		}, expectedHostTables("4.00 1.00 256.00 2.00", "2.00 unavailable unavailable 5.00", "6.00 3.00", "3 0.25 12.50", "2.00 6.00 150.00", "0.50 3.50"), "", 14),
 		Entry("missing discard time and sectors keep discard IOPS visible", "vda", func(f *fixture) {
 			delete(f.hostVectors, hostDiscardTime)
 			delete(f.hostVectors, hostDiscardSectors)
-		}, "data vda 4.00 2.00 6.00 1.00 2.00 256.00 1024.00 2.00 5.00 3.00 3 0.25 12.50 2.00 unavailable unavailable 0.50 3.50", "", 14),
+		}, expectedHostTables("4.00 1.00 256.00 2.00", "2.00 2.00 1024.00 5.00", "6.00 3.00", "3 0.25 12.50", "2.00 unavailable unavailable", "0.50 3.50"), "", 14),
 		Entry("missing discard completions keep total discarded MiB visible", "vda", func(f *fixture) {
 			delete(f.hostVectors, hostDiscards)
-		}, "data vda 4.00 2.00 6.00 1.00 2.00 256.00 1024.00 2.00 5.00 3.00 3 0.25 12.50 unavailable unavailable 150.00 0.50 3.50", "", 14),
+		}, expectedHostTables("4.00 1.00 256.00 2.00", "2.00 2.00 1024.00 5.00", "6.00 3.00", "3 0.25 12.50", "unavailable unavailable 150.00", "0.50 3.50"), "", 14),
 		Entry("missing flush time keeps flush rate visible", "vda", func(f *fixture) {
 			delete(f.hostVectors, hostFlushTime)
-		}, "data vda 4.00 2.00 6.00 1.00 2.00 256.00 1024.00 2.00 5.00 3.00 3 0.25 12.50 2.00 6.00 150.00 0.50 unavailable", "", 14),
+		}, expectedHostTables("4.00 1.00 256.00 2.00", "2.00 2.00 1024.00 5.00", "6.00 3.00", "3 0.25 12.50", "2.00 6.00 150.00", "0.50 unavailable"), "", 14),
 		Entry("missing flush completions leave flush metrics unavailable", "vda", func(f *fixture) {
 			delete(f.hostVectors, hostFlushes)
-		}, "data vda 4.00 2.00 6.00 1.00 2.00 256.00 1024.00 2.00 5.00 3.00 3 0.25 12.50 2.00 6.00 150.00 unavailable unavailable", "", 14),
+		}, expectedHostTables("4.00 1.00 256.00 2.00", "2.00 2.00 1024.00 5.00", "6.00 3.00", "3 0.25 12.50", "2.00 6.00 150.00", "unavailable unavailable"), "", 14),
 		Entry("missing in-flight gauge keeps average queue depth visible", "vda", func(f *fixture) {
 			delete(f.hostVectors, hostInFlightIO)
-		}, "data vda 4.00 2.00 6.00 1.00 2.00 256.00 1024.00 2.00 5.00 3.00 unavailable 0.25 12.50 2.00 6.00 150.00 0.50 3.50", "", 14),
+		}, expectedHostTables("4.00 1.00 256.00 2.00", "2.00 2.00 1024.00 5.00", "6.00 3.00", "unavailable 0.25 12.50", "2.00 6.00 150.00", "0.50 3.50"), "", 14),
 		Entry("missing busy time keeps average queue depth visible", "vda", func(f *fixture) {
 			delete(f.hostVectors, hostBusyTime)
-		}, "data vda 4.00 2.00 6.00 1.00 2.00 256.00 1024.00 2.00 5.00 3.00 3 0.25 unavailable 2.00 6.00 150.00 0.50 3.50", "", 14),
+		}, expectedHostTables("4.00 1.00 256.00 2.00", "2.00 2.00 1024.00 5.00", "6.00 3.00", "3 0.25 unavailable", "2.00 6.00 150.00", "0.50 3.50"), "", 14),
 		Entry("idle device", "vda", func(f *fixture) {
 			for _, samples := range f.hostVectors {
 				samples[0].Value = 0
 			}
-		}, "data vda 0.00 0.00 0.00 0.00 0.00 - - - - - 0 0.00 0.00 0.00 - 0.00 0.00 -", "", 14),
+		}, expectedHostTables("0.00 0.00 - -", "0.00 0.00 - -", "0.00 -", "0 0.00 0.00", "0.00 - 0.00", "0.00 -"), "", 14),
 		Entry("rates for another device or node", "vda", func(f *fixture) {
 			f.hostVectors[hostReads][0].Metric[nodeLabel] = "worker-b"
 			f.hostVectors[hostWrites][0].Metric[deviceLabel] = "vdb"
-		}, "data vda unavailable unavailable unavailable 1.00 2.00 unavailable unavailable unavailable unavailable unavailable 3 0.25 12.50 2.00 6.00 150.00 0.50 3.50", "", 14),
+		}, expectedHostTables("unavailable 1.00 unavailable unavailable", "unavailable 2.00 unavailable unavailable", "unavailable unavailable", "3 0.25 12.50", "2.00 6.00 150.00", "0.50 3.50"), "", 14),
 		Entry("duplicate sources are ambiguous", "vda", func(f *fixture) {
 			f.hostVectors[hostReads] = append(f.hostVectors[hostReads], hostTestSample(8))
-		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "ambiguous monitoring rate", 1),
+		}, unavailableHostReport, "ambiguous monitoring rate", 1),
 		Entry("rates from different exporter targets are not combined", "vda", func(f *fixture) {
 			f.hostVectors[hostReadTime][0].Metric["pod"] = "another-exporter"
-		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "different node-exporter targets", 3),
+		}, unavailableHostReport, "different node-exporter targets", 3),
 		Entry("node-exporter rates missing", "vda", func(f *fixture) {
 			f.hostVectors = nil
-		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "no recent node-exporter device rates", 14),
+		}, unavailableHostReport, "no recent node-exporter device rates", 14),
 		Entry("stopped VM", "vda", func(f *fixture) {
 			f.vmi = nil
 		}, "Host device performance: unavailable (VMI is not running on a node).", "", 0),
 		Entry("migration in progress", "vda", func(f *fixture) {
 			f.vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{}
-		}, "data vda unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable unavailable", "migration is in progress", 0),
+		}, unavailableHostReport, "migration is in progress", 0),
 	)
 
 	DescribeTable("reject incomplete host device mappings", func(args []string, expected string) {
