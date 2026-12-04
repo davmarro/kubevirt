@@ -43,6 +43,7 @@ const (
 	hostReadTime         = "node_disk_read_time_seconds_total"
 	hostWriteTime        = "node_disk_write_time_seconds_total"
 	hostWeightedIOTime   = "node_disk_io_time_weighted_seconds_total"
+	hostBusyTime         = "node_disk_io_time_seconds_total"
 	hostInFlightIO       = "node_disk_io_now"
 	hostReadBytes        = "node_disk_read_bytes_total"
 	hostWrittenBytes     = "node_disk_written_bytes_total"
@@ -111,7 +112,7 @@ func (h hostLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, dis
 	} else {
 		fmt.Fprintf(w, "\nHost device performance (whole device on %s, lookback %s, evaluated at %s):\n", vmi.Status.NodeName, window, at.UTC().Format(time.RFC3339))
 	}
-	fmt.Fprintln(w, "DISK\tDEVICE\tREAD IOPS\tWRITE IOPS\tTOTAL IOPS\tREAD MiB/s\tWRITE MiB/s\tREAD KiB/op\tWRITE KiB/op\tREAD LATENCY ms\tWRITE LATENCY ms\tTOTAL LATENCY ms\tIN-FLIGHT I/O\tAVG QUEUE DEPTH\tDISCARD OPS/s\tDISCARD LATENCY ms\tDISCARDED MiB\tFLUSH OPS/s\tFLUSH LATENCY ms")
+	fmt.Fprintln(w, "DISK\tDEVICE\tREAD IOPS\tWRITE IOPS\tTOTAL IOPS\tREAD MiB/s\tWRITE MiB/s\tREAD KiB/op\tWRITE KiB/op\tREAD LATENCY ms\tWRITE LATENCY ms\tTOTAL LATENCY ms\tIN-FLIGHT I/O\tAVG QUEUE DEPTH\tBUSY TIME %\tDISCARD OPS/s\tDISCARD LATENCY ms\tDISCARDED MiB\tFLUSH OPS/s\tFLUSH LATENCY ms")
 	for _, disk := range disks {
 		if device, ok := h.devices[disk.name]; ok {
 			fmt.Fprintf(w, "%s\t%s\t%s\n", disk.name, device, strings.Join(hostDiskPerformance(rates[device], window), "\t"))
@@ -143,7 +144,7 @@ func (h hostLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, at
 	rates := map[string]diskRates{}
 	for _, metric := range []string{
 		hostReads, hostWrites, hostReadTime, hostWriteTime, hostWeightedIOTime, hostReadBytes, hostWrittenBytes, hostInFlightIO,
-		hostDiscards, hostDiscardTime, hostDiscardSectors, hostFlushes, hostFlushTime,
+		hostDiscards, hostDiscardTime, hostDiscardSectors, hostFlushes, hostFlushTime, hostBusyTime,
 	} {
 		query := hostDeviceQuery(metric, devicePattern, vmi.Status.NodeName, window)
 		vector, err := h.source.queryVector(ctx, metric, query, at)
@@ -201,6 +202,7 @@ func hostDiskPerformance(rates diskRates, window time.Duration) []string {
 	readTime, hasReadTime := rates[hostReadTime]
 	writeTime, hasWriteTime := rates[hostWriteTime]
 	queueDepth, hasQueueDepth := rates[hostWeightedIOTime]
+	busyTime, hasBusyTime := rates[hostBusyTime]
 	discards, hasDiscards := rates[hostDiscards]
 	discardTime, hasDiscardTime := rates[hostDiscardTime]
 	discardSectors, hasDiscardSectors := rates[hostDiscardSectors]
@@ -224,6 +226,7 @@ func hostDiskPerformance(rates diskRates, window time.Duration) []string {
 		formatPerOperation(readTime+writeTime, total, millisecondsPerSecond, hasReadTime && hasWriteTime && hasTotal),
 		inFlight,
 		formatRate(queueDepth, hasQueueDepth),
+		formatRate(busyTime*100, hasBusyTime),
 		formatRate(discards, hasDiscards),
 		formatPerOperation(discardTime, discards, millisecondsPerSecond, hasDiscardTime && hasDiscards),
 		formatRate(discardSectors*window.Seconds()*diskStatsSectorBytes/bytesPerMiB, hasDiscardSectors),
