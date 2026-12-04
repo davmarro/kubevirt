@@ -87,9 +87,13 @@ func vmiMetricsWindow(vmi *v1.VirtualMachineInstance, at time.Time) time.Duratio
 	return at.Sub(start).Truncate(time.Second)
 }
 
-// Require a recent stored sample without depending on one scrape containing the series.
 func rateQuery(selector string, window time.Duration) string {
-	return fmt.Sprintf("rate(%s[%ds]) and present_over_time(%s[%ds])", selector, int64(window.Seconds()), selector, int64(monitoringMaxAge.Seconds()))
+	return recentSampleQuery(fmt.Sprintf("rate(%s[%ds])", selector, int64(window.Seconds())), selector, monitoringMaxAge)
+}
+
+// Require a recent stored sample without depending on one scrape containing the series.
+func recentSampleQuery(query, selector string, maxAge time.Duration) string {
+	return fmt.Sprintf("%s and present_over_time(%s[%ds])", query, selector, int64(maxAge.Seconds()))
 }
 
 func formatRate(rate float64, available bool) string {

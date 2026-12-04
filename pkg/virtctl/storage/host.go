@@ -43,6 +43,7 @@ const (
 	hostReadTime         = "node_disk_read_time_seconds_total"
 	hostWriteTime        = "node_disk_write_time_seconds_total"
 	hostWeightedIOTime   = "node_disk_io_time_weighted_seconds_total"
+	hostInFlightIO       = "node_disk_io_now"
 	hostReadBytes        = "node_disk_read_bytes_total"
 	hostWrittenBytes     = "node_disk_written_bytes_total"
 	hostDiscards         = "node_disk_discards_completed_total"
@@ -110,7 +111,7 @@ func (h hostLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, dis
 	} else {
 		fmt.Fprintf(w, "\nHost device performance (whole device on %s, lookback %s, evaluated at %s):\n", vmi.Status.NodeName, window, at.UTC().Format(time.RFC3339))
 	}
-	fmt.Fprintln(w, "DISK\tDEVICE\tREAD IOPS\tWRITE IOPS\tTOTAL IOPS\tREAD MiB/s\tWRITE MiB/s\tREAD KiB/op\tWRITE KiB/op\tREAD LATENCY ms\tWRITE LATENCY ms\tTOTAL LATENCY ms\tAVG QUEUE DEPTH\tDISCARD OPS/s\tDISCARD LATENCY ms\tDISCARDED MiB\tFLUSH OPS/s\tFLUSH LATENCY ms")
+	fmt.Fprintln(w, "DISK\tDEVICE\tREAD IOPS\tWRITE IOPS\tTOTAL IOPS\tREAD MiB/s\tWRITE MiB/s\tREAD KiB/op\tWRITE KiB/op\tREAD LATENCY ms\tWRITE LATENCY ms\tTOTAL LATENCY ms\tIN-FLIGHT I/O\tAVG QUEUE DEPTH\tDISCARD OPS/s\tDISCARD LATENCY ms\tDISCARDED MiB\tFLUSH OPS/s\tFLUSH LATENCY ms")
 	for _, disk := range disks {
 		if device, ok := h.devices[disk.name]; ok {
 			fmt.Fprintf(w, "%s\t%s\t%s\n", disk.name, device, strings.Join(hostDiskPerformance(rates[device], window), "\t"))
@@ -141,7 +142,7 @@ func (h hostLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, at
 	sources := map[string]model.Metric{}
 	rates := map[string]diskRates{}
 	for _, metric := range []string{
-		hostReads, hostWrites, hostReadTime, hostWriteTime, hostWeightedIOTime, hostReadBytes, hostWrittenBytes,
+		hostReads, hostWrites, hostReadTime, hostWriteTime, hostWeightedIOTime, hostReadBytes, hostWrittenBytes, hostInFlightIO,
 		hostDiscards, hostDiscardTime, hostDiscardSectors, hostFlushes, hostFlushTime,
 	} {
 		query := hostDeviceQuery(metric, devicePattern, vmi.Status.NodeName, window)
@@ -161,6 +162,8 @@ func (h hostLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, at
 			if _, duplicate := rates[device][metric]; duplicate {
 				return nil, fmt.Errorf("ambiguous monitoring rate %s for device %s", metric, device)
 			}
+			// Gauge samples can retain their metric name, which is not part of the exporter identity.
+			delete(sample.Metric, model.MetricNameLabel)
 			if previous := sources[device]; previous != nil && !previous.Equal(sample.Metric) {
 				return nil, fmt.Errorf("monitoring rates for device %s have different node-exporter targets", device)
 			}
@@ -181,7 +184,13 @@ func hostDeviceQuery(metric, devices, node string, window time.Duration) string 
 	byNode := fmt.Sprintf(`%s{device=~%q,node=%q}`, metric, devices, node)
 	// Exporters without a node label can be associated through their scrape pod.
 	byPod := fmt.Sprintf(`%s{device=~%q,node="",namespace!="",pod!=""}`, metric, devices)
-	return fmt.Sprintf(`(%s) or ((%s) and on (cluster,namespace,pod) kube_pod_info{node=%q})`, rateQuery(byNode, window), rateQuery(byPod, window), node)
+	query := func(selector string) string {
+		if metric == hostInFlightIO {
+			return recentSampleQuery(selector, selector, min(window, monitoringMaxAge))
+		}
+		return rateQuery(selector, window)
+	}
+	return fmt.Sprintf(`(%s) or ((%s) and on (cluster,namespace,pod) kube_pod_info{node=%q})`, query(byNode), query(byPod), node)
 }
 
 func hostDiskPerformance(rates diskRates, window time.Duration) []string {
@@ -198,6 +207,10 @@ func hostDiskPerformance(rates diskRates, window time.Duration) []string {
 	flushes, hasFlushes := rates[hostFlushes]
 	flushTime, hasFlushTime := rates[hostFlushTime]
 	total, hasTotal := reads+writes, hasReads && hasWrites
+	inFlight := Unavailable
+	if operations, available := rates[hostInFlightIO]; available {
+		inFlight = fmt.Sprintf("%.0f", operations)
+	}
 	return []string{
 		formatRate(reads, hasReads),
 		formatRate(writes, hasWrites),
@@ -209,6 +222,7 @@ func hostDiskPerformance(rates diskRates, window time.Duration) []string {
 		formatPerOperation(readTime, reads, millisecondsPerSecond, hasReadTime && hasReads),
 		formatPerOperation(writeTime, writes, millisecondsPerSecond, hasWriteTime && hasWrites),
 		formatPerOperation(readTime+writeTime, total, millisecondsPerSecond, hasReadTime && hasWriteTime && hasTotal),
+		inFlight,
 		formatRate(queueDepth, hasQueueDepth),
 		formatRate(discards, hasDiscards),
 		formatPerOperation(discardTime, discards, millisecondsPerSecond, hasDiscardTime && hasDiscards),
