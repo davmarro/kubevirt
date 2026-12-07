@@ -59,65 +59,65 @@ var _ = Describe("CSI attachment status", func() {
 			Expect(stderr).To(ContainSubstring(warning))
 		}
 	},
-		Entry("attached", func(*fixture, *storagev1.VolumeAttachment) {}, "example.csi.test Bound attached", "", 1),
+		Entry("attached", func(*fixture, *storagev1.VolumeAttachment) {}, "example.csi.test Bound Bound attached", "", 1),
 		Entry("multiple disks share a single attachment list", func(f *fixture, _ *storagev1.VolumeAttachment) {
 			volume := f.vmi.Spec.Volumes[0]
 			volume.Name = "other-disk"
 			f.vmi.Spec.Volumes = append(f.vmi.Spec.Volumes, volume)
 			f.vmi.Spec.Domain.Devices.Disks = append(f.vmi.Spec.Domain.Devices.Disks, v1.Disk{Name: volume.Name})
-		}, "example.csi.test Bound attached", "", 1),
+		}, "example.csi.test Bound Bound attached", "", 1),
 		Entry("not attached yet", func(_ *fixture, a *storagev1.VolumeAttachment) {
 			a.Status.Attached = false
-		}, "example.csi.test Bound not attached", "", 1),
+		}, "example.csi.test Bound Bound not attached", "", 1),
 		Entry("last attach error stays on the disk row", func(_ *fixture, a *storagev1.VolumeAttachment) {
 			a.Status.Attached = false
 			a.Status.AttachError = &storagev1.VolumeError{Message: "access denied\nretrying"}
-		}, `example.csi.test Bound not attached (last error: "access denied\nretrying")`, "", 1),
+		}, `example.csi.test Bound Bound not attached (last error: "access denied\nretrying")`, "", 1),
 		Entry("attached after a previous error", func(_ *fixture, a *storagev1.VolumeAttachment) {
 			a.Status.AttachError = &storagev1.VolumeError{Message: "previous error"}
-		}, "example.csi.test Bound attached", "", 1),
+		}, "example.csi.test Bound Bound attached", "", 1),
 		Entry("unrelated PV", func(_ *fixture, a *storagev1.VolumeAttachment) {
 			a.Spec.Source.PersistentVolumeName = new("other-pv")
-		}, "example.csi.test Bound unavailable", "", 1),
+		}, "example.csi.test Bound Bound unavailable", "", 1),
 		Entry("unrelated node", func(_ *fixture, a *storagev1.VolumeAttachment) {
 			a.Spec.NodeName = "worker-b"
-		}, "example.csi.test Bound unavailable", "", 1),
+		}, "example.csi.test Bound Bound unavailable", "", 1),
 		Entry("unrelated driver", func(_ *fixture, a *storagev1.VolumeAttachment) {
 			a.Spec.Attacher = "other.csi.test"
-		}, "example.csi.test Bound unavailable", "", 1),
+		}, "example.csi.test Bound Bound unavailable", "", 1),
 		Entry("attachment without a PV source", func(_ *fixture, a *storagev1.VolumeAttachment) {
 			a.Spec.Source.PersistentVolumeName = nil
-		}, "example.csi.test Bound unavailable", "", 1),
+		}, "example.csi.test Bound Bound unavailable", "", 1),
 		Entry("no attachment record", func(f *fixture, _ *storagev1.VolumeAttachment) {
 			f.attachments = nil
-		}, "example.csi.test Bound unavailable", "", 1),
+		}, "example.csi.test Bound Bound unavailable", "", 1),
 		Entry("ambiguous attachment records", func(f *fixture, a *storagev1.VolumeAttachment) {
 			other := a.DeepCopy()
 			other.Name = "duplicate"
 			f.attachments = append(f.attachments, other)
-		}, "example.csi.test Bound unavailable", "", 1),
+		}, "example.csi.test Bound Bound unavailable", "", 1),
 		Entry("attachment is being deleted", func(_ *fixture, a *storagev1.VolumeAttachment) {
 			now := metav1.Now()
 			a.DeletionTimestamp = &now
-		}, "example.csi.test Bound unavailable", "", 1),
+		}, "example.csi.test Bound Bound unavailable", "", 1),
 		Entry("forbidden list preserves the disk row", func(f *fixture, _ *storagev1.VolumeAttachment) {
 			f.fail = "volumeattachments"
-		}, "example.csi.test Bound unavailable", "cannot list CSI volume attachments", 1),
+		}, "example.csi.test Bound Bound unavailable", "cannot list CSI volume attachments", 1),
 		Entry("non-CSI volume skips the lookup", func(f *fixture, _ *storagev1.VolumeAttachment) {
 			f.pv.Spec.CSI = nil
-		}, "not CSI Bound not applicable", "", 0),
+		}, "not CSI Bound Bound not applicable", "", 0),
 		Entry("missing driver name skips the lookup", func(f *fixture, _ *storagev1.VolumeAttachment) {
 			f.pv.Spec.CSI.Driver = ""
-		}, "not reported Bound unavailable", "", 0),
+		}, "not reported Bound Bound unavailable", "", 0),
 		Entry("stopped VM skips the lookup", func(f *fixture, _ *storagev1.VolumeAttachment) {
 			f.vmi = nil
-		}, "example.csi.test Bound unavailable", "", 0),
+		}, "example.csi.test Bound Bound unavailable", "", 0),
 		Entry("completed VMI skips the lookup", func(f *fixture, _ *storagev1.VolumeAttachment) {
 			f.vmi.Status.Phase = v1.Succeeded
-		}, "example.csi.test Bound unavailable", "", 0),
+		}, "example.csi.test Bound Bound unavailable", "", 0),
 		Entry("unscheduled VMI skips the lookup", func(f *fixture, _ *storagev1.VolumeAttachment) {
 			f.vmi.Status.NodeName = ""
-		}, "example.csi.test Bound unavailable", "", 0),
+		}, "example.csi.test Bound Bound unavailable", "", 0),
 	)
 })
 

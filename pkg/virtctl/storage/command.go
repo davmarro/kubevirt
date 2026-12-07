@@ -65,9 +65,9 @@ type storageCommand struct {
 }
 
 type diskInfo struct {
-	name, source, pvc, pv, driver, pvcStatus, attachment, hostPath string
-	hasCSIDriver                                                   bool
-	pvcUID                                                         types.UID
+	name, source, pvc, pv, driver, pvcStatus, pvStatus, attachment, hostPath string
+	hasCSIDriver                                                             bool
+	pvcUID                                                                   types.UID
 }
 
 // NewCommand creates the storage inspection commands.
@@ -206,7 +206,7 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	for _, disk := range spec.Domain.Devices.Disks {
 		volume, found := volumes[disk.Name]
 		if !found {
-			rows = append(rows, diskInfo{name: disk.Name, source: VolumeMissing, pvc: "-", pv: "-", driver: "-", pvcStatus: Unresolved, attachment: Unavailable})
+			rows = append(rows, diskInfo{name: disk.Name, source: VolumeMissing, pvc: "-", pv: "-", driver: "-", pvcStatus: Unresolved, pvStatus: "-", attachment: Unavailable})
 			continue
 		}
 		rows = append(rows, s.inspectDisk(cmd, volume, claims[disk.Name]))
@@ -223,9 +223,9 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	if len(rows) == 0 {
 		fmt.Fprintln(w, "No disks configured.")
 	} else {
-		fmt.Fprintln(w, "DISK\tSOURCE\tPVC\tPV\tCSI DRIVER\tPVC STATUS\tCSI ATTACHMENT")
+		fmt.Fprintln(w, "DISK\tSOURCE\tPVC\tPV\tCSI DRIVER\tPVC STATUS\tPV STATUS\tCSI ATTACHMENT")
 		for _, row := range rows {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.name, row.source, row.pvc, row.pv, row.driver, row.pvcStatus, row.attachment)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.name, row.source, row.pvc, row.pv, row.driver, row.pvcStatus, row.pvStatus, row.attachment)
 		}
 		printHostStorage(w, rows)
 	}
@@ -249,7 +249,7 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 }
 
 func (s *storageCommand) inspectDisk(cmd *cobra.Command, volume v1.Volume, currentClaim string) diskInfo {
-	row := diskInfo{name: volume.Name, source: "non-PVC", pvc: "-", pv: "-", driver: "-", pvcStatus: NotApplicable, attachment: Unavailable}
+	row := diskInfo{name: volume.Name, source: "non-PVC", pvc: "-", pv: "-", driver: "-", pvcStatus: NotApplicable, pvStatus: "-", attachment: Unavailable}
 	var claimName string
 	switch {
 	case volume.PersistentVolumeClaim != nil:
@@ -301,15 +301,16 @@ func (s *storageCommand) inspectDisk(cmd *cobra.Command, volume v1.Volume, curre
 	row.pv = pvc.Spec.VolumeName
 	pv, err := s.client.CoreV1().PersistentVolumes().Get(cmd.Context(), row.pv, metav1.GetOptions{})
 	if err != nil {
-		row.driver = Unavailable
+		row.driver, row.pvStatus = Unavailable, Unavailable
 		cmd.PrintErrf("Warning: cannot read PV %s: %v\n", row.pv, err)
 		return row
 	}
 	if ref := pv.Spec.ClaimRef; ref != nil && (ref.Namespace != s.namespace || ref.Name != pvc.Name || (ref.UID != "" && ref.UID != pvc.UID)) {
-		row.driver = Unresolved
+		row.driver, row.pvStatus = Unresolved, Unresolved
 		cmd.PrintErrf("Warning: PV %s claim reference does not match PVC %s/%s\n", row.pv, s.namespace, pvc.Name)
 		return row
 	}
+	row.pvStatus = present(string(pv.Status.Phase), Unknown)
 	if pvc.Status.Phase == corev1.ClaimBound {
 		row.hostPath = pvHostPath(pv)
 	}
