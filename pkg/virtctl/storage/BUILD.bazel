@@ -11,6 +11,7 @@ go_library(
         "host.go",
         "metrics.go",
         "prometheus.go",
+        "provider.go",
     ],
     importpath = "kubevirt.io/kubevirt/pkg/virtctl/storage",
     visibility = ["//visibility:public"],

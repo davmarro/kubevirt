@@ -65,9 +65,9 @@ type storageCommand struct {
 }
 
 type diskInfo struct {
-	name, source, pvc, pv, driver, pvcStatus, pvStatus, attachment, hostPath string
-	hasCSIDriver                                                             bool
-	pvcUID                                                                   types.UID
+	name, source, pvc, pv, driver, pvcStatus, pvStatus, attachment, hostPath, csiVolumeHandle string
+	hasCSIDriver                                                                              bool
+	pvcUID                                                                                    types.UID
 }
 
 // NewCommand creates the storage inspection commands.
@@ -228,6 +228,7 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.name, row.source, row.pvc, row.pv, row.driver, row.pvcStatus, row.pvStatus, row.attachment)
 		}
 		printHostStorage(w, rows)
+		printStorageProvider(w, rows)
 	}
 	if err := w.Flush(); err != nil {
 		return err
@@ -319,6 +320,7 @@ func (s *storageCommand) inspectDisk(cmd *cobra.Command, volume v1.Volume, curre
 	} else {
 		row.driver = present(pv.Spec.CSI.Driver, NotReported)
 		row.hasCSIDriver = pv.Spec.CSI.Driver != ""
+		row.csiVolumeHandle = pv.Spec.CSI.VolumeHandle
 	}
 	return row
 }

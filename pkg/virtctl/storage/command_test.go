@@ -373,6 +373,35 @@ var _ = Describe("Storage inspection", func() {
 		}, []string{"data -"}),
 	)
 
+	DescribeTable("show CSI volume handles for resolved PVs", func(change func(*fixture), expected []string) {
+		f := newFixture()
+		change(f)
+
+		out, _, err := f.run("inspect", "demo")
+		Expect(err).NotTo(HaveOccurred())
+		_, section, found := strings.Cut(out, "\nStorage provider:\n")
+		Expect(found).To(Equal(len(expected) > 0))
+		if found {
+			handles, _, _ := strings.Cut(section, "\n\n")
+			Expect(normalizedReportLines(handles)).To(Equal(append([]string{"DISK CSI VOLUME HANDLE"}, expected...)))
+		}
+	},
+		Entry("CSI-backed and container disks", func(f *fixture) {
+			f.vmi.Spec.Domain.Devices.Disks = append(f.vmi.Spec.Domain.Devices.Disks, v1.Disk{Name: "root"})
+			f.vmi.Spec.Volumes = append(f.vmi.Spec.Volumes, v1.Volume{
+				Name:         "root",
+				VolumeSource: v1.VolumeSource{ContainerDisk: &v1.ContainerDiskSource{Image: "example/disk"}},
+			})
+		}, []string{"data \"opaque-volume-id\""}),
+		Entry("opaque handle with a line break", func(f *fixture) {
+			f.pv.Spec.CSI.VolumeHandle = "/storage/part\nid"
+		}, []string{"data \"/storage/part\\nid\""}),
+		Entry("CSI PV without a handle", func(f *fixture) { f.pv.Spec.CSI.VolumeHandle = "" }, nil),
+		Entry("non-CSI PV", func(f *fixture) { f.pv.Spec.CSI = nil }, nil),
+		Entry("unbound PVC", func(f *fixture) { f.pvc.Spec.VolumeName = "" }, nil),
+		Entry("PV claim reference does not match", func(f *fixture) { f.pv.Spec.ClaimRef.UID = "another-claim" }, nil),
+	)
+
 	DescribeTable("show the source of VM and node context", func(change func(*fixture), expected []string, warning string) {
 		f := newFixture()
 		change(f)
