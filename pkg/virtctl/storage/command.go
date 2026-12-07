@@ -232,7 +232,7 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	if err := csi.printVolumeWarnings(cmd, rows); err != nil {
+	if err := csi.printVolumeWarnings(cmd, vmi, rows); err != nil {
 		return err
 	}
 	source := newPrometheusSource(s.prometheusURL, s.prometheusCA, s.client.Config)

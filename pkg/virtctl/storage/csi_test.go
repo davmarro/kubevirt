@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	v1 "kubevirt.io/api/core/v1"
 )
 
@@ -120,7 +121,7 @@ var _ = Describe("CSI attachment status", func() {
 	)
 })
 
-var _ = Describe("PVC warnings", func() {
+var _ = Describe("Volume warnings", func() {
 	BeforeEach(mockStorageClient)
 
 	DescribeTable("shows only the latest warning for each resolved PVC",
@@ -130,7 +131,7 @@ var _ = Describe("PVC warnings", func() {
 			older := &corev1.Event{
 				ObjectMeta: metav1.ObjectMeta{Name: "z-older", Namespace: testNamespace, CreationTimestamp: metav1.NewTime(at)},
 				InvolvedObject: corev1.ObjectReference{
-					Kind: "PersistentVolumeClaim", Namespace: f.pvc.Namespace, Name: f.pvc.Name, UID: f.pvc.UID,
+					Kind: persistentVolumeClaimKind, Namespace: f.pvc.Namespace, Name: f.pvc.Name, UID: f.pvc.UID,
 				},
 				Type: corev1.EventTypeWarning, Reason: "ProvisioningFailed", Message: "earlier error",
 				LastTimestamp: metav1.NewTime(at),
@@ -184,7 +185,7 @@ var _ = Describe("PVC warnings", func() {
 		}, nil, 1, ""),
 		Entry("skips normal events and unrelated resource kinds", func(_ *fixture, older, newer *corev1.Event) {
 			older.Type = corev1.EventTypeNormal
-			newer.InvolvedObject.Kind = "Pod"
+			newer.InvolvedObject.Kind = podKind
 		}, nil, 1, ""),
 		Entry("omits the section when no warnings exist", func(f *fixture, _, _ *corev1.Event) {
 			f.coreExtras = nil
@@ -217,6 +218,69 @@ var _ = Describe("PVC warnings", func() {
 		}, nil, 0, "cannot read PVC"),
 		Entry("preserves the report when listing events is forbidden", func(f *fixture, _, _ *corev1.Event) {
 			f.fail = "events"
-		}, nil, 1, "cannot list PVC events"),
+		}, nil, 1, "cannot list volume warning events"),
+	)
+
+	DescribeTable("shows the latest attach or mount warning for an active virt-launcher pod",
+		func(change func(*fixture, *corev1.Event, *corev1.Event), expected string) {
+			f := newFixture()
+			f.vmi.Status.Phase, f.vmi.Status.NodeName = v1.Scheduling, ""
+			f.vmi.Status.ActivePods = map[types.UID]string{"pod-uid": "worker-a"}
+			at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+			attach := &corev1.Event{
+				ObjectMeta: metav1.ObjectMeta{Name: "z-attach", Namespace: testNamespace},
+				InvolvedObject: corev1.ObjectReference{
+					Kind: podKind, Namespace: testNamespace, Name: "virt-launcher-demo", UID: "pod-uid",
+				},
+				Type: corev1.EventTypeWarning, Reason: failedAttachVolumeReason, Message: "attach failed",
+				LastTimestamp: metav1.NewTime(at),
+			}
+			mount := attach.DeepCopy()
+			mount.Name, mount.Reason, mount.Message = "a-mount", failedMountReason, "mount failed\nretrying"
+			mount.LastTimestamp = metav1.NewTime(at.Add(time.Minute))
+			pvc := &corev1.Event{
+				ObjectMeta:     metav1.ObjectMeta{Name: "provisioning", Namespace: testNamespace},
+				InvolvedObject: corev1.ObjectReference{Kind: persistentVolumeClaimKind, Name: f.pvc.Name, UID: f.pvc.UID},
+				Type:           corev1.EventTypeWarning,
+				Reason:         "ProvisioningFailed",
+				Message:        "provisioning warning",
+			}
+			f.coreExtras = append(f.coreExtras, attach, mount, pvc)
+			if change != nil {
+				change(f, attach, mount)
+			}
+
+			out, stderr, err := f.run("inspect", "demo")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(stderr).To(BeEmpty())
+			Expect(f.eventLists).To(Equal(1))
+			Expect(normalizedReportLines(out)).To(ContainElement("claim-a ProvisioningFailed \"provisioning warning\""))
+			_, section, found := strings.Cut(out, "\nvirt-launcher volume warning:\n")
+			if expected == "" {
+				Expect(found).To(BeFalse())
+				return
+			}
+			Expect(found).To(BeTrue())
+			warning, _, _ := strings.Cut(section, "\n\n")
+			Expect(normalizedReportLines(warning)).To(Equal([]string{"POD REASON MESSAGE", expected}))
+		},
+		Entry("latest mount error while the VMI is scheduling", nil, "virt-launcher-demo FailedMount \"mount failed\\nretrying\""),
+		Entry("uses the last observation of a repeated attach error", func(_ *fixture, attach, mount *corev1.Event) {
+			attach.Series = &corev1.EventSeries{LastObservedTime: metav1.NewMicroTime(mount.LastTimestamp.Add(time.Minute))}
+		}, "virt-launcher-demo FailedAttachVolume \"attach failed\""),
+		Entry("ignores an earlier pod with the same name", func(_ *fixture, _, mount *corev1.Event) {
+			mount.InvolvedObject.UID = "earlier-pod-uid"
+		}, "virt-launcher-demo FailedAttachVolume \"attach failed\""),
+		Entry("considers multiple active pods", func(f *fixture, _, mount *corev1.Event) {
+			mount.InvolvedObject.Name, mount.InvolvedObject.UID = "virt-launcher-demo-target", "target-pod-uid"
+			f.vmi.Status.ActivePods[mount.InvolvedObject.UID] = "worker-b"
+		}, "virt-launcher-demo-target FailedMount \"mount failed\\nretrying\""),
+		Entry("ignores normal and unrelated pod events", func(_ *fixture, attach, mount *corev1.Event) {
+			attach.Type = corev1.EventTypeNormal
+			mount.Reason = "FailedScheduling"
+		}, ""),
+		Entry("omits pod warnings for a completed VMI", func(f *fixture, _, _ *corev1.Event) {
+			f.vmi.Status.Phase = v1.Succeeded
+		}, ""),
 	)
 })

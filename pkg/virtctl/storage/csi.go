@@ -33,6 +33,14 @@ import (
 	v1 "kubevirt.io/api/core/v1"
 )
 
+const (
+	warningEventsSelector     = "type=" + corev1.EventTypeWarning
+	persistentVolumeClaimKind = "PersistentVolumeClaim"
+	podKind                   = "Pod"
+	failedAttachVolumeReason  = "FailedAttachVolume"
+	failedMountReason         = "FailedMount"
+)
+
 type csiLevel struct {
 	client storagev1.StorageV1Interface
 	events coreclient.EventInterface
@@ -77,33 +85,47 @@ func (c csiLevel) readAttachments(cmd *cobra.Command, vmi *v1.VirtualMachineInst
 	}
 }
 
-func (c csiLevel) printVolumeWarnings(cmd *cobra.Command, disks []diskInfo) error {
+func (c csiLevel) printVolumeWarnings(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disks []diskInfo) error {
 	latest := map[types.UID]*corev1.Event{}
 	for _, disk := range disks {
 		if disk.pvcUID != "" {
 			latest[disk.pvcUID] = nil
 		}
 	}
-	if len(latest) == 0 {
+	var activePods map[types.UID]string
+	if vmi != nil && !vmi.IsFinal() {
+		activePods = vmi.Status.ActivePods
+	}
+	if len(latest) == 0 && len(activePods) == 0 {
 		return nil
 	}
 
-	events, err := c.events.List(cmd.Context(), metav1.ListOptions{
-		FieldSelector: "involvedObject.kind=PersistentVolumeClaim,type=Warning",
-	})
+	events, err := c.events.List(cmd.Context(), metav1.ListOptions{FieldSelector: warningEventsSelector})
 	if err != nil {
-		cmd.PrintErrf("Warning: cannot list PVC events: %v\n", err)
+		cmd.PrintErrf("Warning: cannot list volume warning events: %v\n", err)
 		return nil
 	}
+
+	var latestPodWarning *corev1.Event
 	for i := range events.Items {
 		event := &events.Items[i]
-		uid := event.InvolvedObject.UID
-		previous, known := latest[uid]
-		if !known || event.Type != corev1.EventTypeWarning || event.InvolvedObject.Kind != "PersistentVolumeClaim" {
+		if event.Type != corev1.EventTypeWarning {
 			continue
 		}
-		if previous == nil || eventLastSeen(event).After(eventLastSeen(previous)) {
-			latest[uid] = event
+		uid := event.InvolvedObject.UID
+		switch event.InvolvedObject.Kind {
+		case persistentVolumeClaimKind:
+			if previous, known := latest[uid]; known && (previous == nil || eventLastSeen(event).After(eventLastSeen(previous))) {
+				latest[uid] = event
+			}
+		case podKind:
+			_, active := activePods[uid]
+			if !active || (event.Reason != failedAttachVolumeReason && event.Reason != failedMountReason) {
+				continue
+			}
+			if latestPodWarning == nil || eventLastSeen(event).After(eventLastSeen(latestPodWarning)) {
+				latestPodWarning = event
+			}
 		}
 	}
 
@@ -120,6 +142,10 @@ func (c csiLevel) printVolumeWarnings(cmd *cobra.Command, disks []diskInfo) erro
 		}
 		fmt.Fprintf(w, "%s\t%s\t%q\n", disk.pvc, event.Reason, event.Message)
 		delete(latest, disk.pvcUID)
+	}
+	if latestPodWarning != nil {
+		fmt.Fprintln(w, "\nvirt-launcher volume warning:\nPOD\tREASON\tMESSAGE")
+		fmt.Fprintf(w, "%s\t%s\t%q\n", latestPodWarning.InvolvedObject.Name, latestPodWarning.Reason, latestPodWarning.Message)
 	}
 	return w.Flush()
 }
