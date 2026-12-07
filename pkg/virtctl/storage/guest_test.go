@@ -41,6 +41,7 @@ func filesystemSample(device, mount string, value float64) *model.Sample {
 	delete(sample.Metric, driveLabel)
 	sample.Metric[guestDeviceLabel] = model.LabelValue(device)
 	sample.Metric[guestMountLabel] = model.LabelValue(mount)
+	sample.Metric[guestFSTypeLabel] = "ext4"
 	return sample
 }
 
@@ -91,16 +92,16 @@ var _ = Describe("Guest filesystem metrics", func() {
 			Expect(rows).To(ConsistOf(expected))
 		}
 	},
-		Entry("capacity and used space", func(map[string]model.Vector) {}, []guestFilesystem{{"vdb", "/data", &twoGiB, &halfGiB}}, ""),
-		Entry("zero used space", func(f map[string]model.Vector) { f[FilesystemUsed][0].Value = 0 }, []guestFilesystem{{"vdb", "/data", &twoGiB, &zero}}, ""),
-		Entry("capacity missing", func(f map[string]model.Vector) { delete(f, FilesystemCapacity) }, []guestFilesystem{{"vdb", "/data", nil, &halfGiB}}, ""),
-		Entry("used space missing", func(f map[string]model.Vector) { delete(f, FilesystemUsed) }, []guestFilesystem{{"vdb", "/data", &twoGiB, nil}}, ""),
+		Entry("capacity and used space", func(map[string]model.Vector) {}, []guestFilesystem{{"vdb", "/data", "ext4", &twoGiB, &halfGiB}}, ""),
+		Entry("zero used space", func(f map[string]model.Vector) { f[FilesystemUsed][0].Value = 0 }, []guestFilesystem{{"vdb", "/data", "ext4", &twoGiB, &zero}}, ""),
+		Entry("capacity missing", func(f map[string]model.Vector) { delete(f, FilesystemCapacity) }, []guestFilesystem{{"vdb", "/data", "ext4", nil, &halfGiB}}, ""),
+		Entry("used space missing", func(f map[string]model.Vector) { delete(f, FilesystemUsed) }, []guestFilesystem{{"vdb", "/data", "ext4", &twoGiB, nil}}, ""),
 		Entry("all gauges missing", func(f map[string]model.Vector) { clear(f) }, nil, "no recent filesystem metrics"),
 		Entry("unknown device preserves the filesystem", func(f map[string]model.Vector) {
 			for _, samples := range f {
 				delete(samples[0].Metric, guestDeviceLabel)
 			}
-		}, []guestFilesystem{{NotReported, "/data", &twoGiB, &halfGiB}}, ""),
+		}, []guestFilesystem{{NotReported, "/data", "ext4", &twoGiB, &halfGiB}}, ""),
 		Entry("missing mount identity", func(f map[string]model.Vector) {
 			for _, samples := range f {
 				delete(samples[0].Metric, guestMountLabel)
@@ -131,7 +132,7 @@ var _ = Describe("Guest filesystem metrics", func() {
 		Entry("multiple mounts on one guest device", func(f map[string]model.Vector) {
 			f[FilesystemCapacity] = append(f[FilesystemCapacity], filesystemSample("vdb", "/data/logs", bytesPerGiB))
 			f[FilesystemUsed] = append(model.Vector{filesystemSample("vdb", "/data/logs", .25*bytesPerGiB)}, f[FilesystemUsed]...)
-		}, []guestFilesystem{{"vdb", "/data", &twoGiB, &halfGiB}, {"vdb", "/data/logs", &oneGiB, &quarterGiB}}, ""),
+		}, []guestFilesystem{{"vdb", "/data", "ext4", &twoGiB, &halfGiB}, {"vdb", "/data/logs", "ext4", &oneGiB, &quarterGiB}}, ""),
 		Entry("separators in labels do not merge distinct filesystems", func(f map[string]model.Vector) {
 			f[FilesystemCapacity] = model.Vector{
 				filesystemSample("/dev/vdb:/mnt", "/data", 2*bytesPerGiB),
@@ -141,11 +142,11 @@ var _ = Describe("Guest filesystem metrics", func() {
 				filesystemSample("/dev/vdb", "/mnt:/data", bytesPerGiB),
 				filesystemSample("/dev/vdb:/mnt", "/data", .5*bytesPerGiB),
 			}
-		}, []guestFilesystem{{"/dev/vdb:/mnt", "/data", &twoGiB, &halfGiB}, {"/dev/vdb", "/mnt:/data", &fourGiB, &oneGiB}}, ""),
+		}, []guestFilesystem{{"/dev/vdb:/mnt", "/data", "ext4", &twoGiB, &halfGiB}, {"/dev/vdb", "/mnt:/data", "ext4", &fourGiB, &oneGiB}}, ""),
 		Entry("join differently ordered gauges", func(f map[string]model.Vector) {
 			f[FilesystemCapacity] = append(f[FilesystemCapacity], filesystemSample("vda1", "/", 4*bytesPerGiB))
 			f[FilesystemUsed] = append(model.Vector{filesystemSample("vda1", "/", bytesPerGiB)}, f[FilesystemUsed]...)
-		}, []guestFilesystem{{"vda1", "/", &fourGiB, &oneGiB}, {"vdb", "/data", &twoGiB, &halfGiB}}, ""),
+		}, []guestFilesystem{{"vda1", "/", "ext4", &fourGiB, &oneGiB}, {"vdb", "/data", "ext4", &twoGiB, &halfGiB}}, ""),
 	)
 
 	DescribeTable("query gauges at one timestamp with source freshness and known VMI lifetime", func(age time.Duration) {
@@ -189,11 +190,12 @@ var _ = Describe("Guest filesystem metrics", func() {
 		}
 		if strings.Contains(out, "Guest filesystems (Prometheus,") {
 			Expect(out).To(ContainSubstring("DEVICE"))
+			Expect(out).To(ContainSubstring("FSTYPE"))
 			Expect(out).To(ContainSubstring("CAPACITY GiB"))
 			Expect(out).To(ContainSubstring("USED GiB"))
 			Expect(out).To(ContainSubstring("USED %"))
 			lines := strings.Split(strings.SplitN(out, "Guest filesystems (Prometheus,", 2)[1], "\n")
-			Expect(strings.Fields(lines[2])[:5]).To(Equal([]string{"vdb", "/data", "2.00", "0.50", "25.00"}))
+			Expect(strings.Fields(lines[2])[:6]).To(Equal([]string{"vdb", "/data", "ext4", "2.00", "0.50", "25.00"}))
 		}
 	},
 		Entry("available gauges", func(*fixture) {}, "Guest filesystems (Prometheus, evaluated at", ""),
@@ -277,7 +279,7 @@ var _ = Describe("Guest filesystem metrics", func() {
 		for _, line := range strings.Split(guest, "\n") {
 			lines = append(lines, strings.Join(strings.Fields(line), " "))
 		}
-		Expect(lines).To(ContainElement("DEVICE MOUNT POINT CAPACITY GiB USED GiB USED % VM DISK"))
+		Expect(lines).To(ContainElement("DEVICE MOUNT POINT FSTYPE CAPACITY GiB USED GiB USED % VM DISK"))
 		Expect(strings.Join(lines, "\n")).To(ContainSubstring(strings.Join(expectedRows, "\n")))
 		Expect(guest).NotTo(ContainSubstring(Unresolved))
 		count := 0
@@ -291,40 +293,50 @@ var _ = Describe("Guest filesystem metrics", func() {
 			Expect(stderr).To(ContainSubstring(warning))
 		}
 	},
-		Entry("known disk without legend", func(*fixture) {}, []string{"vdb /data 2.00 0.50 25.00 data"}, "", false),
+		Entry("known disk without legend", func(*fixture) {}, []string{"vdb /data ext4 2.00 0.50 25.00 data"}, "", false),
+		Entry("uses the filesystem type from either gauge", func(f *fixture) {
+			delete(f.filesystems[FilesystemCapacity][0].Metric, guestFSTypeLabel)
+		}, []string{"vdb /data ext4 2.00 0.50 25.00 data"}, "", false),
+		Entry("absent filesystem type preserves filesystem values", func(f *fixture) {
+			delete(f.filesystems[FilesystemCapacity][0].Metric, guestFSTypeLabel)
+			delete(f.filesystems[FilesystemUsed][0].Metric, guestFSTypeLabel)
+		}, []string{"vdb /data unavailable 2.00 0.50 25.00 data"}, "", false),
+		Entry("conflicting filesystem types preserve filesystem values", func(f *fixture) {
+			f.filesystems[FilesystemUsed][0].Metric[guestFSTypeLabel] = "xfs"
+		}, []string{"vdb /data unavailable 2.00 0.50 25.00 data"}, "", false),
 		Entry("calculates usage before rounding GiB", func(f *fixture) {
 			f.filesystems[FilesystemCapacity][0].Value = 3 * bytesPerMiB
 			f.filesystems[FilesystemUsed][0].Value = bytesPerMiB
-		}, []string{"vdb /data 0.00 0.00 33.33 data"}, "", false),
+		}, []string{"vdb /data ext4 0.00 0.00 33.33 data"}, "", false),
 		Entry("zero used bytes yield zero percent", func(f *fixture) {
 			f.filesystems[FilesystemUsed][0].Value = 0
-		}, []string{"vdb /data 2.00 0.00 0.00 data"}, "", false),
+		}, []string{"vdb /data ext4 2.00 0.00 0.00 data"}, "", false),
 		Entry("zero capacity leaves usage percentage unavailable", func(f *fixture) {
 			f.filesystems[FilesystemCapacity][0].Value = 0
-		}, []string{"vdb /data 0.00 0.50 unavailable data"}, "", false),
+		}, []string{"vdb /data ext4 0.00 0.50 unavailable data"}, "", false),
 		Entry("missing capacity leaves usage percentage unavailable", func(f *fixture) {
 			delete(f.filesystems, FilesystemCapacity)
-		}, []string{"vdb /data unavailable 0.50 unavailable data"}, "", false),
+		}, []string{"vdb /data ext4 unavailable 0.50 unavailable data"}, "", false),
 		Entry("missing used bytes leave usage percentage unavailable", func(f *fixture) {
 			delete(f.filesystems, FilesystemUsed)
-		}, []string{"vdb /data 2.00 unavailable unavailable data"}, "", false),
-		Entry("missing serial preserves values", func(f *fixture) { f.vmi.Spec.Domain.Devices.Disks[0].Serial = "" }, []string{"vdb /data 2.00 0.50 25.00 -"}, "", true),
-		Entry("missing filesystem metadata preserves values", func(f *fixture) { f.filesystemInfo.Items = nil }, []string{"vdb /data 2.00 0.50 25.00 -"}, "", true),
-		Entry("unavailable metadata preserves values", func(f *fixture) { f.filesystemError = fmt.Errorf("filesystem metadata unavailable") }, []string{"vdb /data 2.00 0.50 25.00 -"}, "cannot map guest filesystems", true),
-		Entry("forbidden metadata preserves values", func(f *fixture) { f.filesystemError = fmt.Errorf("filesystemlist is forbidden") }, []string{"vdb /data 2.00 0.50 25.00 -"}, "filesystemlist is forbidden", true),
+		}, []string{"vdb /data ext4 2.00 unavailable unavailable data"}, "", false),
+		Entry("missing serial preserves values", func(f *fixture) { f.vmi.Spec.Domain.Devices.Disks[0].Serial = "" }, []string{"vdb /data ext4 2.00 0.50 25.00 -"}, "", true),
+		Entry("missing filesystem metadata preserves values", func(f *fixture) { f.filesystemInfo.Items = nil }, []string{"vdb /data ext4 2.00 0.50 25.00 -"}, "", true),
+		Entry("unavailable metadata preserves values", func(f *fixture) { f.filesystemError = fmt.Errorf("filesystem metadata unavailable") }, []string{"vdb /data ext4 2.00 0.50 25.00 -"}, "cannot map guest filesystems", true),
+		Entry("forbidden metadata preserves values", func(f *fixture) { f.filesystemError = fmt.Errorf("filesystemlist is forbidden") }, []string{"vdb /data ext4 2.00 0.50 25.00 -"}, "filesystemlist is forbidden", true),
 		Entry("one legend for multiple missing associations", func(f *fixture) {
 			f.filesystemInfo.Items = nil
 			f.filesystems[FilesystemCapacity] = append(f.filesystems[FilesystemCapacity], filesystemSample("vda1", "/", 4*bytesPerGiB))
 			f.filesystems[FilesystemUsed] = append(f.filesystems[FilesystemUsed], filesystemSample("vda1", "/", bytesPerGiB))
-		}, []string{"vda1 / 4.00 1.00 25.00 -", "vdb /data 2.00 0.50 25.00 -"}, "", true),
+		}, []string{"vda1 / ext4 4.00 1.00 25.00 -", "vdb /data ext4 2.00 0.50 25.00 -"}, "", true),
 		Entry("legend with both known and missing associations", func(f *fixture) {
 			f.filesystems[FilesystemCapacity] = append(f.filesystems[FilesystemCapacity], filesystemSample("vdz1", "/", 4*bytesPerGiB))
 			f.filesystems[FilesystemUsed] = append(f.filesystems[FilesystemUsed], filesystemSample("vdz1", "/", bytesPerGiB))
-		}, []string{"vdz1 / 4.00 1.00 25.00 -", "vdb /data 2.00 0.50 25.00 data"}, "", true),
+		}, []string{"vdz1 / ext4 4.00 1.00 25.00 -", "vdb /data ext4 2.00 0.50 25.00 data"}, "", true),
 		Entry("filesystem spanning known disks without legend", func(f *fixture) {
 			f.vmi.Spec.Domain.Devices.Disks = append(f.vmi.Spec.Domain.Devices.Disks, v1.Disk{Name: "aaa", Serial: "serial-other"})
 			f.filesystemInfo.Items[0].Disk = append(f.filesystemInfo.Items[0].Disk, v1.VirtualMachineInstanceFileSystemDisk{Serial: "serial-other"})
-		}, []string{"vdb /data 2.00 0.50 25.00 aaa,data"}, "", false),
+		}, []string{"vdb /data ext4 2.00 0.50 25.00 aaa,data"}, "", false),
 	)
 
 	DescribeTable("propagate cancellation", func(beforeQuery bool) {

@@ -38,6 +38,7 @@ const (
 	FilesystemUsed     = "kubevirt_vmi_filesystem_used_bytes"
 	guestDeviceLabel   = "disk_name"
 	guestMountLabel    = "mount_point"
+	guestFSTypeLabel   = "file_system_type"
 	bytesPerGiB        = 1024 * 1024 * 1024
 )
 
@@ -47,7 +48,7 @@ type guestLevel struct {
 }
 
 type guestFilesystem struct {
-	device, mount            string
+	device, mount, fsType    string
 	capacityBytes, usedBytes *float64
 }
 
@@ -78,7 +79,7 @@ func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance) er
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 	fmt.Fprintf(w, "\nGuest filesystems (Prometheus, evaluated at %s):\n", at.UTC().Format(time.RFC3339))
-	fmt.Fprintln(w, "DEVICE\tMOUNT POINT\tCAPACITY GiB\tUSED GiB\tUSED %\tVM DISK")
+	fmt.Fprintln(w, "DEVICE\tMOUNT POINT\tFSTYPE\tCAPACITY GiB\tUSED GiB\tUSED %\tVM DISK")
 	ordered := slices.SortedFunc(maps.Values(filesystems), func(a, b guestFilesystem) int {
 		if a.mount == b.mount {
 			return strings.Compare(a.device, b.device)
@@ -95,7 +96,7 @@ func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance) er
 		if fs.capacityBytes != nil && *fs.capacityBytes > 0 && fs.usedBytes != nil {
 			usedPercent = formatRate(*fs.usedBytes / *fs.capacityBytes * 100, true)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", fs.device, fs.mount,
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", fs.device, fs.mount, present(fs.fsType, Unavailable),
 			formatGuestGiB(fs.capacityBytes), formatGuestGiB(fs.usedBytes), usedPercent, disk)
 	}
 	if unmapped {
@@ -150,6 +151,12 @@ func (g guestLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, a
 			}
 			value := float64(sample.Value)
 			*field = &value
+			if fsType := string(labels[guestFSTypeLabel]); fsType != "" {
+				if row.fsType != "" && row.fsType != fsType {
+					fsType = Unavailable
+				}
+				row.fsType = fsType
+			}
 			rows[key] = row
 		}
 	}
