@@ -77,6 +77,16 @@ func (d domainLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, d
 		values := diskPerformance(rates[disk.name])
 		fmt.Fprintf(w, "%s\t%s\n", disk.name, strings.Join(values, "\t"))
 	}
+
+	// Accumulated I/O seconds per second give a completion-based estimate of queue depth.
+	fmt.Fprintln(w, "\nEstimated average queue depth (I/O):\nDISK\tREAD\tWRITE\tTOTAL")
+	for _, disk := range disks {
+		metrics := rates[disk.name]
+		read, hasRead := metrics[ReadTimesSeconds]
+		write, hasWrite := metrics[WriteTimesSeconds]
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", disk.name,
+			formatRate(read, hasRead), formatRate(write, hasWrite), formatRate(read+write, hasRead && hasWrite))
+	}
 	return w.Flush()
 }
 

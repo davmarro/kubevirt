@@ -188,27 +188,40 @@ var _ = Describe("Domain performance from Prometheus", func() {
 		}
 	})
 
-	DescribeTable("use disk aliases without guessing guest device associations", func(drive string, includeWrites bool, expected []string) {
+	DescribeTable("use disk aliases for performance and estimated queue depth", func(drive string, rates diskRates, expectedPerformance []string, expectedQueue string) {
 		f := newFixture()
-		rates := diskRates{IOPSRead: 10, ReadTimesSeconds: .02, FlushRequests: 2, FlushTimesSeconds: .01}
-		if includeWrites {
-			rates[IOPSWrite], rates[WriteTimesSeconds] = 2, .01
-		}
 		f.rates = domainRates{drive: rates}
 		out, stderr, err := f.run("inspect", "demo")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(stderr).To(BeEmpty())
 		Expect(out).To(ContainSubstring("Domain performance (Prometheus, lookback 5m0s, evaluated at"))
-		lines := strings.Split(strings.SplitN(out, "\nGuest filesystems", 2)[0], "\n")
-		fields := strings.Fields(lines[len(lines)-2])
-		Expect(normalizedReportLines(out)).To(ContainElement("DISK READ IOPS WRITE IOPS TOTAL IOPS READ MiB/s WRITE MiB/s READ KiB/op WRITE KiB/op READ LATENCY ms WRITE LATENCY ms TOTAL LATENCY ms FLUSH OPS/s FLUSH LATENCY ms"))
+		performance, queue, found := strings.Cut(out, "\nEstimated average queue depth (I/O):\n")
+		Expect(found).To(BeTrue())
+		lines := normalizedReportLines(strings.TrimSpace(performance))
+		Expect(lines).To(ContainElement("DISK READ IOPS WRITE IOPS TOTAL IOPS READ MiB/s WRITE MiB/s READ KiB/op WRITE KiB/op READ LATENCY ms WRITE LATENCY ms TOTAL LATENCY ms FLUSH OPS/s FLUSH LATENCY ms"))
+		fields := strings.Fields(lines[len(lines)-1])
 		Expect(fields).To(HaveLen(13))
 		Expect(fields[0]).To(Equal("data"))
-		Expect(fields[1:]).To(Equal(expected))
+		Expect(fields[1:]).To(Equal(expectedPerformance))
+		queue, _, _ = strings.Cut(queue, "\nGuest filesystems")
+		Expect(normalizedReportLines(strings.TrimSpace(queue))).To(Equal([]string{"DISK READ WRITE TOTAL", "data " + expectedQueue}))
 	},
-		Entry("VMI disk alias with only read rates", "data", false, []string{"10.00", Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, "2.00", Unavailable, Unavailable, "2.00", "5.00"}),
-		Entry("VMI disk alias with read and write rates", "data", true, []string{"10.00", "2.00", "12.00", Unavailable, Unavailable, Unavailable, Unavailable, "2.00", "5.00", "2.50", "2.00", "5.00"}),
-		Entry("unmapped target name", "vdb", false, []string{Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable}),
+		Entry("VMI disk alias with only read rates", "data",
+			diskRates{IOPSRead: 10, ReadTimesSeconds: .02, FlushRequests: 2, FlushTimesSeconds: .01},
+			[]string{"10.00", Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, "2.00", Unavailable, Unavailable, "2.00", "5.00"},
+			"0.02 unavailable unavailable"),
+		Entry("VMI disk alias with read and write rates", "data",
+			diskRates{IOPSRead: 10, ReadTimesSeconds: .02, IOPSWrite: 2, WriteTimesSeconds: .01, FlushRequests: 2, FlushTimesSeconds: .01},
+			[]string{"10.00", "2.00", "12.00", Unavailable, Unavailable, Unavailable, Unavailable, "2.00", "5.00", "2.50", "2.00", "5.00"},
+			"0.02 0.01 0.03"),
+		Entry("idle disk has a zero estimated queue depth", "data",
+			diskRates{IOPSRead: 0, ReadTimesSeconds: 0, IOPSWrite: 0, WriteTimesSeconds: 0},
+			[]string{"0.00", "0.00", "0.00", Unavailable, Unavailable, Unavailable, Unavailable, "-", "-", "-", Unavailable, Unavailable},
+			"0.00 0.00 0.00"),
+		Entry("unmapped target name", "vdb",
+			diskRates{IOPSRead: 10, ReadTimesSeconds: .02, FlushRequests: 2, FlushTimesSeconds: .01},
+			[]string{Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable},
+			"unavailable unavailable unavailable"),
 	)
 
 	It("propagates cancellation without hiding the resource report", func() {
