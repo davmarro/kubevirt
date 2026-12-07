@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
 	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/client-go/kubecli"
 )
@@ -57,13 +58,14 @@ func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance) er
 		cmd.Println("\nGuest filesystems: unavailable (VMI is not running on a node).")
 		return nil
 	}
+	agentStatus := guestAgentStatus(vmi)
 	at := time.Now()
 	filesystems, err := g.query(cmd.Context(), vmi, at)
 	if err != nil {
 		if cmd.Context().Err() != nil {
 			return cmd.Context().Err()
 		}
-		cmd.Println("\nGuest filesystems: unavailable")
+		cmd.Printf("\nGuest filesystems: unavailable\nGuest agent: %s\n", agentStatus)
 		cmd.PrintErrf("Warning: Guest filesystems unavailable: %v\n", err)
 		return nil
 	}
@@ -78,7 +80,7 @@ func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance) er
 		cmd.PrintErrf("Warning: cannot map guest filesystems to disks: %v\n", err)
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-	fmt.Fprintf(w, "\nGuest filesystems (Prometheus, evaluated at %s):\n", at.UTC().Format(time.RFC3339))
+	fmt.Fprintf(w, "\nGuest filesystems (Prometheus, evaluated at %s):\nGuest agent: %s\n", at.UTC().Format(time.RFC3339), agentStatus)
 	fmt.Fprintln(w, "DEVICE\tMOUNT POINT\tFSTYPE\tCAPACITY GiB\tUSED GiB\tUSED %\tVM DISK")
 	ordered := slices.SortedFunc(maps.Values(filesystems), func(a, b guestFilesystem) int {
 		if a.mount == b.mount {
@@ -104,6 +106,25 @@ func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance) er
 VM DISK: "-" means the association is unavailable.`)
 	}
 	return w.Flush()
+}
+
+func guestAgentStatus(vmi *v1.VirtualMachineInstance) string {
+	// virt-handler removes AgentConnected when the agent disconnects.
+	status := corev1.ConditionFalse
+	for _, condition := range vmi.Status.Conditions {
+		if condition.Type == v1.VirtualMachineInstanceAgentConnected {
+			status = condition.Status
+			break
+		}
+	}
+	switch status {
+	case corev1.ConditionTrue:
+		return "connected"
+	case corev1.ConditionFalse:
+		return "not connected"
+	default:
+		return Unknown
+	}
 }
 
 func formatGuestGiB(value *float64) string {

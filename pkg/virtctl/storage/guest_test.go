@@ -32,6 +32,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/prometheus/common/model"
 	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1 "kubevirt.io/api/core/v1"
 )
@@ -176,13 +177,21 @@ var _ = Describe("Guest filesystem metrics", func() {
 		}
 	}, Entry("existing VMI", time.Hour), Entry("recently created VMI", 30*time.Second))
 
-	DescribeTable("display Guest context independently of Domain disk metrics", func(change func(*fixture), expected, warning string) {
+	agentCondition := func(status corev1.ConditionStatus) v1.VirtualMachineInstanceCondition {
+		return v1.VirtualMachineInstanceCondition{Type: v1.VirtualMachineInstanceAgentConnected, Status: status}
+	}
+	DescribeTable("display Guest context independently of Domain disk metrics", func(change func(*fixture), expected, warning, agentStatus string) {
 		f := newFixture()
 		change(f)
 		out, stderr, err := f.run("inspect", "demo")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(ContainSubstring("VM: storage-test/demo"))
 		Expect(out).To(ContainSubstring(expected))
+		if agentStatus == "" {
+			Expect(out).NotTo(ContainSubstring("Guest agent:"))
+		} else {
+			Expect(out).To(ContainSubstring("Guest agent: " + agentStatus + "\n"))
+		}
 		if warning == "" {
 			Expect(stderr).To(BeEmpty())
 		} else {
@@ -195,26 +204,43 @@ var _ = Describe("Guest filesystem metrics", func() {
 			Expect(out).To(ContainSubstring("USED GiB"))
 			Expect(out).To(ContainSubstring("USED %"))
 			lines := strings.Split(strings.SplitN(out, "Guest filesystems (Prometheus,", 2)[1], "\n")
-			Expect(strings.Fields(lines[2])[:6]).To(Equal([]string{"vdb", "/data", "ext4", "2.00", "0.50", "25.00"}))
+			Expect(strings.Fields(lines[3])[:6]).To(Equal([]string{"vdb", "/data", "ext4", "2.00", "0.50", "25.00"}))
 		}
 	},
-		Entry("available gauges", func(*fixture) {}, "Guest filesystems (Prometheus, evaluated at", ""),
-		Entry("missing guest-agent filesystem data", func(f *fixture) { f.filesystems = nil }, "Guest filesystems: unavailable", "no recent filesystem metrics"),
-		Entry("Domain metrics missing", func(f *fixture) { f.rates = nil }, "Guest filesystems (Prometheus, evaluated at", "no recent storage rates"),
-		Entry("no configured Domain disks", func(f *fixture) { f.vmi.Spec.Domain.Devices.Disks = nil }, "Guest filesystems (Prometheus, evaluated at", ""),
-		Entry("no VMI", func(f *fixture) { f.vmi = nil }, "Guest filesystems: unavailable (VMI is not running on a node).", ""),
-		Entry("completed VMI", func(f *fixture) { f.vmi.Status.Phase = v1.Succeeded }, "Guest filesystems: unavailable (VMI is not running on a node).", ""),
-		Entry("unscheduled VMI", func(f *fixture) { f.vmi.Status.NodeName = "" }, "Guest filesystems: unavailable (VMI is not running on a node).", ""),
-		Entry("forbidden monitoring", func(f *fixture) { f.monitorStatus = http.StatusForbidden }, "Guest filesystems: unavailable", "cannot query"),
-		Entry("unavailable monitoring", func(f *fixture) { f.monitorStatus = http.StatusBadGateway }, "Guest filesystems: unavailable", "cannot query"),
-		Entry("invalid monitoring response", func(f *fixture) { f.monitorBody = "bad{" }, "Guest filesystems: unavailable", "cannot query"),
+		Entry("connected agent with available gauges", func(f *fixture) {
+			f.vmi.Status.Conditions = append(f.vmi.Status.Conditions, agentCondition(corev1.ConditionTrue))
+		}, "Guest filesystems (Prometheus, evaluated at", "", "connected"),
+		Entry("connected agent without recent gauges", func(f *fixture) {
+			f.vmi.Status.Conditions = append(f.vmi.Status.Conditions, agentCondition(corev1.ConditionTrue))
+			f.filesystems = nil
+		}, "Guest filesystems: unavailable", "no recent filesystem metrics", "connected"),
+		Entry("explicitly disconnected agent", func(f *fixture) {
+			f.vmi.Status.Conditions = append(f.vmi.Status.Conditions, agentCondition(corev1.ConditionFalse))
+			f.filesystems = nil
+		}, "Guest filesystems: unavailable", "no recent filesystem metrics", "not connected"),
+		Entry("unknown guest agent status", func(f *fixture) {
+			f.vmi.Status.Conditions = append(f.vmi.Status.Conditions, agentCondition(corev1.ConditionUnknown))
+			f.filesystems = nil
+		}, "Guest filesystems: unavailable", "no recent filesystem metrics", "unknown"),
+		Entry("absent AgentConnected condition with missing gauges", func(f *fixture) {
+			f.vmi.Status.Conditions = []v1.VirtualMachineInstanceCondition{{Type: v1.VirtualMachineInstanceReady, Status: corev1.ConditionTrue}}
+			f.filesystems = nil
+		}, "Guest filesystems: unavailable", "no recent filesystem metrics", "not connected"),
+		Entry("Domain metrics missing", func(f *fixture) { f.rates = nil }, "Guest filesystems (Prometheus, evaluated at", "no recent storage rates", "not connected"),
+		Entry("no configured Domain disks", func(f *fixture) { f.vmi.Spec.Domain.Devices.Disks = nil }, "Guest filesystems (Prometheus, evaluated at", "", "not connected"),
+		Entry("no VMI", func(f *fixture) { f.vmi = nil }, "Guest filesystems: unavailable (VMI is not running on a node).", "", ""),
+		Entry("completed VMI", func(f *fixture) { f.vmi.Status.Phase = v1.Succeeded }, "Guest filesystems: unavailable (VMI is not running on a node).", "", ""),
+		Entry("unscheduled VMI", func(f *fixture) { f.vmi.Status.NodeName = "" }, "Guest filesystems: unavailable (VMI is not running on a node).", "", ""),
+		Entry("forbidden monitoring", func(f *fixture) { f.monitorStatus = http.StatusForbidden }, "Guest filesystems: unavailable", "cannot query", "not connected"),
+		Entry("unavailable monitoring", func(f *fixture) { f.monitorStatus = http.StatusBadGateway }, "Guest filesystems: unavailable", "cannot query", "not connected"),
+		Entry("invalid monitoring response", func(f *fixture) { f.monitorBody = "bad{" }, "Guest filesystems: unavailable", "cannot query", "not connected"),
 		Entry("partial monitoring result", func(f *fixture) {
 			f.monitorBody = `{"status":"success","warnings":["partial response"],"data":{"resultType":"vector","result":[]}}`
-		}, "Guest filesystems: unavailable", "incomplete monitoring result"),
+		}, "Guest filesystems: unavailable", "incomplete monitoring result", "not connected"),
 		Entry("unexpected response type", func(f *fixture) {
 			f.monitorBody = `{"status":"success","data":{"resultType":"scalar","result":[1,"2"]}}`
-		}, "Guest filesystems: unavailable", "expected an instant vector"),
-		Entry("migration in progress", func(f *fixture) { f.vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{} }, "Guest filesystems: unavailable", "migration is in progress"),
+		}, "Guest filesystems: unavailable", "expected an instant vector", "not connected"),
+		Entry("migration in progress", func(f *fixture) { f.vmi.Status.MigrationState = &v1.VirtualMachineInstanceMigrationState{} }, "Guest filesystems: unavailable", "migration is in progress", "not connected"),
 	)
 
 	DescribeTable("map guest filesystems by explicit disk serials", func(change func(*v1.VirtualMachineInstance, *v1.VirtualMachineInstanceFileSystemList), expected string) {
