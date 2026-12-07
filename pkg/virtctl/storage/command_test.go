@@ -75,6 +75,9 @@ type fixture struct {
 	eventLists      int
 	hostVectors     map[string]model.Vector
 	hostQueries     []string
+	latencyBuckets  model.Vector
+	latencyQuery    string
+	latencyStatus   int
 }
 
 func newFixture() *fixture {
@@ -171,6 +174,15 @@ func (f *fixture) run(args ...string) (string, string, error) {
 		}
 		if strings.Contains(query, "kubevirt_vmi_filesystem_") {
 			writeFilesystems(w, r, f.filesystems)
+			return
+		}
+		if strings.Contains(query, domainLatencyBucketMetric+"{") {
+			f.latencyQuery = query
+			if f.latencyStatus != 0 {
+				w.WriteHeader(f.latencyStatus)
+				return
+			}
+			writeVector(w, append(model.Vector{}, f.latencyBuckets...))
 			return
 		}
 		writeRates(w, r, f.rates)

@@ -39,6 +39,13 @@ func rateSample(drive string, value float64) *model.Sample {
 	return &model.Sample{Metric: model.Metric{namespaceLabel: testNamespace, nameLabel: "demo", nodeLabel: "worker-a", driveLabel: model.LabelValue(drive)}, Value: model.SampleValue(value), Timestamp: model.Now()}
 }
 
+func latencyBucketSample(drive, operation, upperBound string, value float64) *model.Sample {
+	sample := rateSample(drive, value)
+	sample.Metric["operation"] = model.LabelValue(operation)
+	sample.Metric["le"] = model.LabelValue(upperBound)
+	return sample
+}
+
 func writeRates(w http.ResponseWriter, r *http.Request, rates domainRates) {
 	Expect(r.ParseForm()).To(Succeed())
 	query := r.Form.Get("query")
@@ -203,7 +210,7 @@ var _ = Describe("Domain performance from Prometheus", func() {
 		Expect(fields).To(HaveLen(13))
 		Expect(fields[0]).To(Equal("data"))
 		Expect(fields[1:]).To(Equal(expectedPerformance))
-		queue, _, _ = strings.Cut(queue, "\nGuest filesystems")
+		queue, _, _ = strings.Cut(queue, "\nLatency distribution")
 		Expect(normalizedReportLines(strings.TrimSpace(queue))).To(Equal([]string{"DISK READ WRITE TOTAL", "data " + expectedQueue}))
 	},
 		Entry("VMI disk alias with only read rates", "data",
@@ -222,6 +229,75 @@ var _ = Describe("Domain performance from Prometheus", func() {
 			diskRates{IOPSRead: 10, ReadTimesSeconds: .02, FlushRequests: 2, FlushTimesSeconds: .01},
 			[]string{Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable},
 			"unavailable unavailable unavailable"),
+	)
+
+	DescribeTable("report the Domain latency distribution from classic Prometheus buckets", func(buckets model.Vector, status int, expected []string) {
+		f := newFixture()
+		f.latencyBuckets, f.latencyStatus = buckets, status
+		out, stderr, err := f.run("inspect", "demo")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(out).To(ContainSubstring("Domain performance (Prometheus, lookback 5m0s, evaluated at"))
+		Expect(normalizedReportLines(out)).To(ContainElement("data 0.00 0.00 0.00"))
+		if status == 0 {
+			Expect(stderr).To(BeEmpty())
+		} else {
+			Expect(stderr).To(ContainSubstring("Warning: Domain latency distribution unavailable"))
+		}
+
+		selector := "kubevirt_vmi_storage_io_latency_seconds_bucket{namespace=\"storage-test\",name=\"demo\",node=\"worker-a\",drive!=\"\",operation=~\"read|write|flush\"}"
+		Expect(f.latencyQuery).To(Equal("increase(" + selector + "[300s]) and present_over_time(" + selector + "[120s])"))
+		_, distribution, found := strings.Cut(out, "\nLatency distribution")
+		Expect(found).To(BeTrue())
+		distribution, _, _ = strings.Cut(distribution, "\nGuest filesystems")
+		Expect(normalizedReportLines(strings.TrimSpace("Latency distribution" + distribution))).To(Equal(expected))
+	},
+		Entry("sorts bounds and separates read, write, and flush", model.Vector{
+			latencyBucketSample("data", "read", "+Inf", 6),
+			latencyBucketSample("data", "read", "0.05", 5),
+			latencyBucketSample("data", "read", "0.01", 3.25),
+			latencyBucketSample("data", "read", "0.1", 5),
+			latencyBucketSample("data", "write", "0.01", 0),
+			latencyBucketSample("data", "write", "0.05", 2),
+			latencyBucketSample("data", "write", "+Inf", 2),
+			latencyBucketSample("data", "flush", "0.01", 1),
+			latencyBucketSample("data", "flush", "+Inf", 1),
+		}, 0, []string{
+			"Latency distribution (estimated completions):", "DISK OPERATION LATENCY ms COMPLETIONS",
+			"data read <= 10 3.25", "data read (10, 50] 1.75", "data read > 100 1.00",
+			"data write (10, 50] 2.00", "data flush <= 10 1.00",
+		}),
+		Entry("shows zero activity and keeps missing operations unavailable", model.Vector{
+			latencyBucketSample("data", "read", "0.01", 0),
+			latencyBucketSample("data", "read", "+Inf", 0),
+		}, 0, []string{
+			"Latency distribution (estimated completions):", "DISK OPERATION LATENCY ms COMPLETIONS",
+			"data read - 0.00", "data write - unavailable", "data flush - unavailable",
+		}),
+		Entry("keeps a valid histogram when another operation lacks the overflow bucket", model.Vector{
+			latencyBucketSample("data", "read", "0.01", 2),
+			latencyBucketSample("data", "read", "0.05", 3),
+			latencyBucketSample("data", "flush", "0.01", 1),
+			latencyBucketSample("data", "flush", "+Inf", 2),
+		}, 0, []string{
+			"Latency distribution (estimated completions):", "DISK OPERATION LATENCY ms COMPLETIONS",
+			"data read - unavailable", "data write - unavailable",
+			"data flush <= 10 1.00", "data flush > 10 1.00",
+		}),
+		Entry("rejects decreasing cumulative counts", model.Vector{
+			latencyBucketSample("data", "read", "0.01", 3),
+			latencyBucketSample("data", "read", "+Inf", 1),
+		}, 0, []string{"Latency distribution: unavailable"}),
+		Entry("rejects duplicate bucket bounds", model.Vector{
+			latencyBucketSample("data", "read", "0.01", 1),
+			latencyBucketSample("data", "read", "1e-2", 2),
+			latencyBucketSample("data", "read", "+Inf", 2),
+		}, 0, []string{"Latency distribution: unavailable"}),
+		Entry("ignores an unmapped disk", model.Vector{
+			latencyBucketSample("vdb", "read", "0.01", 1),
+			latencyBucketSample("vdb", "read", "+Inf", 1),
+		}, 0, []string{"Latency distribution: unavailable"}),
+		Entry("shows unavailable when the series is absent", model.Vector{}, 0, []string{"Latency distribution: unavailable"}),
+		Entry("keeps the existing report when the histogram query fails", model.Vector{}, http.StatusBadGateway, []string{"Latency distribution: unavailable"}),
 	)
 
 	It("propagates cancellation without hiding the resource report", func() {

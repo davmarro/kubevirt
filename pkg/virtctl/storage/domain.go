@@ -59,12 +59,21 @@ func (d domainLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, d
 	}
 	at := time.Now()
 	window := vmiMetricsWindow(vmi, at)
-	rates, err := d.query(cmd.Context(), vmi, at, window)
+	ctx, cancel := context.WithTimeout(cmd.Context(), monitoringTimeout)
+	defer cancel()
+	rates, err := d.query(ctx, vmi, at, window)
 	if err != nil {
 		if cmd.Context().Err() != nil {
 			return cmd.Context().Err()
 		}
 		cmd.PrintErrf("Warning: Domain metrics unavailable: %v\n", err)
+	}
+	distributions, histogramErr := d.queryLatencyDistribution(ctx, vmi, disks, at, window)
+	if cmd.Context().Err() != nil {
+		return cmd.Context().Err()
+	}
+	if histogramErr != nil && err == nil {
+		cmd.PrintErrf("Warning: Domain latency distribution unavailable: %v\n", histogramErr)
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 	if err == nil {
@@ -87,6 +96,7 @@ func (d domainLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, d
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", disk.name,
 			formatRate(read, hasRead), formatRate(write, hasWrite), formatRate(read+write, hasRead && hasWrite))
 	}
+	printLatencyDistribution(w, disks, distributions)
 	return w.Flush()
 }
 
@@ -97,8 +107,6 @@ func (d domainLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, 
 	if window < time.Second {
 		return nil, fmt.Errorf("the current VMI running period has insufficient metric history")
 	}
-	ctx, cancel := context.WithTimeout(ctx, monitoringTimeout)
-	defer cancel()
 	rates := domainRates{}
 	for _, metric := range []string{IOPSRead, IOPSWrite, ReadTrafficBytes, WriteTrafficBytes, ReadTimesSeconds, WriteTimesSeconds, FlushRequests, FlushTimesSeconds} {
 		vector, err := d.source.queryVector(ctx, kubevirtVmiStoragePrefix+metric, domainQuery(metric, vmi, window), at)

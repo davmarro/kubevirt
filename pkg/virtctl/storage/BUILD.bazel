@@ -6,6 +6,7 @@ go_library(
         "command.go",
         "csi.go",
         "domain.go",
+        "domain_latency.go",
         "guest.go",
         "host.go",
         "metrics.go",
