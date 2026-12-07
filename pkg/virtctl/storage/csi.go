@@ -137,17 +137,25 @@ func (c csiLevel) printVolumeWarnings(cmd *cobra.Command, vmi *v1.VirtualMachine
 			continue
 		}
 		if !printedHeader {
-			fmt.Fprintln(w, "\nVolume warnings:\nPVC\tREASON\tMESSAGE")
+			fmt.Fprintln(w, "\nVolume warnings:\nPVC\tREASON\tLAST SEEN\tMESSAGE")
 			printedHeader = true
 		}
-		fmt.Fprintf(w, "%s\t%s\t%q\n", disk.pvc, event.Reason, event.Message)
+		printVolumeWarning(w, disk.pvc, event)
 		delete(latest, disk.pvcUID)
 	}
 	if latestPodWarning != nil {
-		fmt.Fprintln(w, "\nvirt-launcher volume warning:\nPOD\tREASON\tMESSAGE")
-		fmt.Fprintf(w, "%s\t%s\t%q\n", latestPodWarning.InvolvedObject.Name, latestPodWarning.Reason, latestPodWarning.Message)
+		fmt.Fprintln(w, "\nvirt-launcher volume warning:\nPOD\tREASON\tLAST SEEN\tMESSAGE")
+		printVolumeWarning(w, latestPodWarning.InvolvedObject.Name, latestPodWarning)
 	}
 	return w.Flush()
+}
+
+func printVolumeWarning(w *tabwriter.Writer, name string, event *corev1.Event) {
+	lastSeen := NotReported
+	if at := eventLastSeen(event); !at.IsZero() {
+		lastSeen = at.UTC().Format(time.RFC3339)
+	}
+	fmt.Fprintf(w, "%s\t%s\t%s\t%q\n", name, event.Reason, lastSeen, event.Message)
 }
 
 func eventLastSeen(event *corev1.Event) time.Time {

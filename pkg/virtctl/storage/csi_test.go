@@ -155,7 +155,7 @@ var _ = Describe("Volume warnings", func() {
 			} else {
 				Expect(found).To(BeTrue())
 				warnings, _, _ := strings.Cut(section, "\n\n")
-				Expect(normalizedReportLines(warnings)).To(Equal(append([]string{"PVC REASON MESSAGE"}, expected...)))
+				Expect(normalizedReportLines(warnings)).To(Equal(append([]string{"PVC REASON LAST SEEN MESSAGE"}, expected...)))
 			}
 			if stderrWarning == "" {
 				Expect(stderr).To(BeEmpty())
@@ -164,22 +164,22 @@ var _ = Describe("Volume warnings", func() {
 			}
 		},
 		Entry("orders warnings by their last occurrence", nil,
-			[]string{`claim-a ProvisioningFailed "last error\nretrying"`}, 1, ""),
+			[]string{`claim-a ProvisioningFailed 2026-01-01T12:01:00Z "last error\nretrying"`}, 1, ""),
 		Entry("uses the last observation of a repeated event", func(_ *fixture, older, newer *corev1.Event) {
 			older.Series = &corev1.EventSeries{LastObservedTime: metav1.NewMicroTime(newer.LastTimestamp.Add(time.Minute))}
-		}, []string{`claim-a ProvisioningFailed "earlier error"`}, 1, ""),
+		}, []string{`claim-a ProvisioningFailed 2026-01-01T12:02:00Z "earlier error"`}, 1, ""),
 		Entry("uses the observation time of a singleton event", func(_ *fixture, older, newer *corev1.Event) {
 			older.EventTime = metav1.NewMicroTime(newer.LastTimestamp.Add(time.Minute))
 			older.LastTimestamp = metav1.Time{}
-		}, []string{`claim-a ProvisioningFailed "earlier error"`}, 1, ""),
+		}, []string{`claim-a ProvisioningFailed 2026-01-01T12:02:00Z "earlier error"`}, 1, ""),
 		Entry("uses the first observation of a legacy event without a last timestamp", func(_ *fixture, older, newer *corev1.Event) {
 			older.FirstTimestamp = metav1.NewTime(newer.LastTimestamp.Add(time.Minute))
 			older.LastTimestamp = metav1.Time{}
-		}, []string{`claim-a ProvisioningFailed "earlier error"`}, 1, ""),
+		}, []string{`claim-a ProvisioningFailed 2026-01-01T12:02:00Z "earlier error"`}, 1, ""),
 		Entry("falls back to creation time when observation times are absent", func(_ *fixture, older, newer *corev1.Event) {
 			older.CreationTimestamp = metav1.NewTime(newer.LastTimestamp.Add(time.Minute))
 			older.LastTimestamp = metav1.Time{}
-		}, []string{`claim-a ProvisioningFailed "earlier error"`}, 1, ""),
+		}, []string{`claim-a ProvisioningFailed 2026-01-01T12:02:00Z "earlier error"`}, 1, ""),
 		Entry("skips events for an earlier PVC of the same name", func(_ *fixture, older, newer *corev1.Event) {
 			older.InvolvedObject.UID, newer.InvolvedObject.UID = "old-claim-uid", "old-claim-uid"
 		}, nil, 1, ""),
@@ -194,13 +194,13 @@ var _ = Describe("Volume warnings", func() {
 			f.vmi = nil
 			f.pvc.Spec.VolumeName = ""
 			f.pvc.Status.Phase = corev1.ClaimPending
-		}, []string{`claim-a ProvisioningFailed "last error\nretrying"`}, 1, ""),
+		}, []string{`claim-a ProvisioningFailed 2026-01-01T12:01:00Z "last error\nretrying"`}, 1, ""),
 		Entry("deduplicates disks backed by the same claim", func(f *fixture, _, _ *corev1.Event) {
 			volume := f.vmi.Spec.Volumes[0]
 			volume.Name = "other-disk"
 			f.vmi.Spec.Volumes = append(f.vmi.Spec.Volumes, volume)
 			f.vmi.Spec.Domain.Devices.Disks = append(f.vmi.Spec.Domain.Devices.Disks, v1.Disk{Name: volume.Name})
-		}, []string{`claim-a ProvisioningFailed "last error\nretrying"`}, 1, ""),
+		}, []string{`claim-a ProvisioningFailed 2026-01-01T12:01:00Z "last error\nretrying"`}, 1, ""),
 		Entry("shows a warning for each affected claim with one API call", func(f *fixture, _, newer *corev1.Event) {
 			other := f.pvc.DeepCopy()
 			other.Name, other.UID, other.Spec.VolumeName = "claim-b", "other-uid", ""
@@ -212,7 +212,7 @@ var _ = Describe("Volume warnings", func() {
 			volume.Name, volume.PersistentVolumeClaim.ClaimName = "other-disk", other.Name
 			f.vmi.Spec.Volumes = append(f.vmi.Spec.Volumes, *volume)
 			f.vmi.Spec.Domain.Devices.Disks = append(f.vmi.Spec.Domain.Devices.Disks, v1.Disk{Name: volume.Name})
-		}, []string{`claim-a ProvisioningFailed "last error\nretrying"`, `claim-b ProvisioningFailed "other error"`}, 1, ""),
+		}, []string{`claim-a ProvisioningFailed 2026-01-01T12:01:00Z "last error\nretrying"`, `claim-b ProvisioningFailed 2026-01-01T12:01:00Z "other error"`}, 1, ""),
 		Entry("skips the lookup without a resolved claim", func(f *fixture, _, _ *corev1.Event) {
 			f.pvc = nil
 		}, nil, 0, "cannot read PVC"),
@@ -254,7 +254,7 @@ var _ = Describe("Volume warnings", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(stderr).To(BeEmpty())
 			Expect(f.eventLists).To(Equal(1))
-			Expect(normalizedReportLines(out)).To(ContainElement("claim-a ProvisioningFailed \"provisioning warning\""))
+			Expect(normalizedReportLines(out)).To(ContainElement("claim-a ProvisioningFailed not reported \"provisioning warning\""))
 			_, section, found := strings.Cut(out, "\nvirt-launcher volume warning:\n")
 			if expected == "" {
 				Expect(found).To(BeFalse())
@@ -262,19 +262,19 @@ var _ = Describe("Volume warnings", func() {
 			}
 			Expect(found).To(BeTrue())
 			warning, _, _ := strings.Cut(section, "\n\n")
-			Expect(normalizedReportLines(warning)).To(Equal([]string{"POD REASON MESSAGE", expected}))
+			Expect(normalizedReportLines(warning)).To(Equal([]string{"POD REASON LAST SEEN MESSAGE", expected}))
 		},
-		Entry("latest mount error while the VMI is scheduling", nil, "virt-launcher-demo FailedMount \"mount failed\\nretrying\""),
+		Entry("latest mount error while the VMI is scheduling", nil, "virt-launcher-demo FailedMount 2026-01-01T12:01:00Z \"mount failed\\nretrying\""),
 		Entry("uses the last observation of a repeated attach error", func(_ *fixture, attach, mount *corev1.Event) {
 			attach.Series = &corev1.EventSeries{LastObservedTime: metav1.NewMicroTime(mount.LastTimestamp.Add(time.Minute))}
-		}, "virt-launcher-demo FailedAttachVolume \"attach failed\""),
+		}, "virt-launcher-demo FailedAttachVolume 2026-01-01T12:02:00Z \"attach failed\""),
 		Entry("ignores an earlier pod with the same name", func(_ *fixture, _, mount *corev1.Event) {
 			mount.InvolvedObject.UID = "earlier-pod-uid"
-		}, "virt-launcher-demo FailedAttachVolume \"attach failed\""),
+		}, "virt-launcher-demo FailedAttachVolume 2026-01-01T12:00:00Z \"attach failed\""),
 		Entry("considers multiple active pods", func(f *fixture, _, mount *corev1.Event) {
 			mount.InvolvedObject.Name, mount.InvolvedObject.UID = "virt-launcher-demo-target", "target-pod-uid"
 			f.vmi.Status.ActivePods[mount.InvolvedObject.UID] = "worker-b"
-		}, "virt-launcher-demo-target FailedMount \"mount failed\\nretrying\""),
+		}, "virt-launcher-demo-target FailedMount 2026-01-01T12:01:00Z \"mount failed\\nretrying\""),
 		Entry("ignores normal and unrelated pod events", func(_ *fixture, attach, mount *corev1.Event) {
 			attach.Type = corev1.EventTypeNormal
 			mount.Reason = "FailedScheduling"
