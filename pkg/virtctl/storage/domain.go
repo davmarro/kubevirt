@@ -77,14 +77,23 @@ func (d domainLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, d
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 	if err == nil {
-		fmt.Fprintf(w, "\nDomain performance (Prometheus, lookback %s, evaluated at %s):\n", window, at.UTC().Format(time.RFC3339))
+		fmt.Fprintf(w, "\nDomain performance (Prometheus):\nLookback %s, evaluated at %s\n", window, at.UTC().Format(time.RFC3339))
 	} else {
 		fmt.Fprintln(w, "\nDomain performance (Prometheus): unavailable")
 	}
-	fmt.Fprintln(w, "DISK\tREAD IOPS\tWRITE IOPS\tTOTAL IOPS\tREAD MiB/s\tWRITE MiB/s\tREAD KiB/op\tWRITE KiB/op\tREAD LATENCY ms\tWRITE LATENCY ms\tTOTAL LATENCY ms\tFLUSH OPS/s\tFLUSH LATENCY ms")
+	fmt.Fprintln(w, "\nDISK\tOPERATION\tIOPS\tMiB/s\tKiB/op\tLATENCY ms")
+	flushRows := make([][]string, 0, len(disks))
 	for _, disk := range disks {
-		values := diskPerformance(rates[disk.name])
-		fmt.Fprintf(w, "%s\t%s\n", disk.name, strings.Join(values, "\t"))
+		readWrite, flush := diskPerformance(disk.name, rates[disk.name])
+		for _, row := range readWrite {
+			fmt.Fprintln(w, strings.Join(row, "\t"))
+		}
+		flushRows = append(flushRows, flush)
+	}
+
+	fmt.Fprintln(w, "\nFlush\nDISK\tOPS/s\tLATENCY ms")
+	for _, row := range flushRows {
+		fmt.Fprintln(w, strings.Join(row, "\t"))
 	}
 
 	// Accumulated I/O seconds per second give a completion-based estimate of queue depth.
@@ -149,7 +158,7 @@ func addDomainRates(rates domainRates, vector model.Vector, metric string, vmi *
 	return nil
 }
 
-func diskPerformance(rates diskRates) []string {
+func diskPerformance(disk string, rates diskRates) (readWrite [][]string, flush []string) {
 	readOps, hasReadOps := rates[IOPSRead]
 	writeOps, hasWriteOps := rates[IOPSWrite]
 	readBytes, hasReadBytes := rates[ReadTrafficBytes]
@@ -160,18 +169,21 @@ func diskPerformance(rates diskRates) []string {
 	flushSeconds, hasFlushSeconds := rates[FlushTimesSeconds]
 
 	totalOps, hasTotalOps := readOps+writeOps, hasReadOps && hasWriteOps
-	return []string{
-		formatRate(readOps, hasReadOps),
-		formatRate(writeOps, hasWriteOps),
-		formatRate(totalOps, hasTotalOps),
-		formatRate(readBytes/bytesPerMiB, hasReadBytes),
-		formatRate(writeBytes/bytesPerMiB, hasWriteBytes),
-		formatPerOperation(readBytes, readOps, 1.0/bytesPerKiB, hasReadBytes && hasReadOps),
-		formatPerOperation(writeBytes, writeOps, 1.0/bytesPerKiB, hasWriteBytes && hasWriteOps),
-		formatPerOperation(readSeconds, readOps, millisecondsPerSecond, hasReadSeconds && hasReadOps),
-		formatPerOperation(writeSeconds, writeOps, millisecondsPerSecond, hasWriteSeconds && hasWriteOps),
-		formatPerOperation(readSeconds+writeSeconds, totalOps, millisecondsPerSecond, hasReadSeconds && hasWriteSeconds && hasTotalOps),
-		formatRate(flushOps, hasFlushOps),
+	return [][]string{
+		{disk, "read",
+			formatRate(readOps, hasReadOps), formatRate(readBytes/bytesPerMiB, hasReadBytes),
+			formatPerOperation(readBytes, readOps, 1.0/bytesPerKiB, hasReadBytes && hasReadOps),
+			formatPerOperation(readSeconds, readOps, millisecondsPerSecond, hasReadSeconds && hasReadOps),
+		},
+		{"", "write",
+			formatRate(writeOps, hasWriteOps), formatRate(writeBytes/bytesPerMiB, hasWriteBytes),
+			formatPerOperation(writeBytes, writeOps, 1.0/bytesPerKiB, hasWriteBytes && hasWriteOps),
+			formatPerOperation(writeSeconds, writeOps, millisecondsPerSecond, hasWriteSeconds && hasWriteOps),
+		},
+		{"", "total", formatRate(totalOps, hasTotalOps), "", "",
+			formatPerOperation(readSeconds+writeSeconds, totalOps, millisecondsPerSecond, hasReadSeconds && hasWriteSeconds && hasTotalOps),
+		},
+	}, []string{disk, formatRate(flushOps, hasFlushOps),
 		formatPerOperation(flushSeconds, flushOps, millisecondsPerSecond, hasFlushSeconds && hasFlushOps),
 	}
 }

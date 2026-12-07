@@ -66,25 +66,31 @@ func writeRates(w http.ResponseWriter, r *http.Request, rates domainRates) {
 var _ = Describe("Domain performance from Prometheus", func() {
 	BeforeEach(mockStorageClient)
 
-	DescribeTable("format per-disk rates and completed-operation latency", func(rates diskRates, expected []string) {
-		Expect(diskPerformance(rates)).To(Equal(expected))
+	DescribeTable("format per-disk rates and completed-operation latency", func(rates diskRates, read, write, total, flush string) {
+		readWrite, flushRow := diskPerformance("data", rates)
+		Expect(readWrite).To(Equal([][]string{
+			append([]string{"data", "read"}, strings.Fields(read)...),
+			append([]string{"", "write"}, strings.Fields(write)...),
+			append([]string{"", "total"}, strings.Split(total, "\t")...),
+		}))
+		Expect(flushRow).To(Equal(append([]string{"data"}, strings.Fields(flush)...)))
 	},
-		Entry("missing rates", diskRates{}, []string{Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable}),
-		Entry("active reads and writes", diskRates{IOPSRead: 4, IOPSWrite: 2, ReadTrafficBytes: 2 * bytesPerMiB, WriteTrafficBytes: bytesPerMiB, ReadTimesSeconds: .008, WriteTimesSeconds: .01}, []string{"4.00", "2.00", "6.00", "2.00", "1.00", "512.00", "512.00", "2.00", "5.00", "3.00", Unavailable, Unavailable}),
-		Entry("average request size uses the rates of each direction", diskRates{IOPSRead: 2, IOPSWrite: 4, ReadTrafficBytes: 5 * bytesPerKiB, WriteTrafficBytes: 48 * bytesPerKiB}, []string{"2.00", "4.00", "6.00", "0.00", "0.05", "2.50", "12.00", Unavailable, Unavailable, Unavailable, Unavailable, Unavailable}),
-		Entry("idle is zero activity and undefined latency", diskRates{IOPSRead: 0, ReadTrafficBytes: 0, ReadTimesSeconds: 0}, []string{"0.00", Unavailable, Unavailable, "0.00", Unavailable, noCompletedOperations, Unavailable, noCompletedOperations, Unavailable, Unavailable, Unavailable, Unavailable}),
-		Entry("missing operation rate", diskRates{ReadTimesSeconds: .01}, []string{Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable}),
-		Entry("missing operation rate preserves throughput", diskRates{ReadTrafficBytes: bytesPerMiB}, []string{Unavailable, Unavailable, Unavailable, "1.00", Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable}),
-		Entry("missing time rate preserves IOPS", diskRates{IOPSRead: 2}, []string{"2.00", Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable}),
-		Entry("missing byte rate does not hide latency", diskRates{IOPSRead: 2, ReadTimesSeconds: .004}, []string{"2.00", Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, "2.00", Unavailable, Unavailable, Unavailable, Unavailable}),
-		Entry("active flushes", diskRates{FlushRequests: 4, FlushTimesSeconds: .02}, []string{Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, "4.00", "5.00"}),
-		Entry("idle flushes", diskRates{FlushRequests: 0, FlushTimesSeconds: 0}, []string{Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, "0.00", noCompletedOperations}),
-		Entry("missing flush request rate", diskRates{FlushTimesSeconds: .01}, []string{Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable}),
-		Entry("missing flush time preserves flush rate", diskRates{FlushRequests: 2}, []string{Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, "2.00", Unavailable}),
-		Entry("nil observation", nil, []string{Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable}),
-		Entry("idle read and write counters show zero total IOPS and undefined latency", diskRates{IOPSRead: 0, IOPSWrite: 0, ReadTimesSeconds: 0, WriteTimesSeconds: 0}, []string{"0.00", "0.00", "0.00", Unavailable, Unavailable, Unavailable, Unavailable, noCompletedOperations, noCompletedOperations, noCompletedOperations, Unavailable, Unavailable}),
-		Entry("an idle direction and active flushes do not change the read and write totals", diskRates{IOPSRead: 0, IOPSWrite: 4, ReadTimesSeconds: 0, WriteTimesSeconds: .012, FlushRequests: 2, FlushTimesSeconds: .01}, []string{"0.00", "4.00", "4.00", Unavailable, Unavailable, Unavailable, Unavailable, noCompletedOperations, "3.00", "3.00", "2.00", "5.00"}),
-		Entry("missing write time preserves total IOPS but not total latency", diskRates{IOPSRead: 4, IOPSWrite: 2, ReadTimesSeconds: .008}, []string{"4.00", "2.00", "6.00", Unavailable, Unavailable, Unavailable, Unavailable, "2.00", Unavailable, Unavailable, Unavailable, Unavailable}),
+		Entry("missing rates", diskRates{}, "unavailable unavailable unavailable unavailable", "unavailable unavailable unavailable unavailable", "unavailable\t\t\tunavailable", "unavailable unavailable"),
+		Entry("active reads and writes", diskRates{IOPSRead: 4, IOPSWrite: 2, ReadTrafficBytes: 2 * bytesPerMiB, WriteTrafficBytes: bytesPerMiB, ReadTimesSeconds: .008, WriteTimesSeconds: .01}, "4.00 2.00 512.00 2.00", "2.00 1.00 512.00 5.00", "6.00\t\t\t3.00", "unavailable unavailable"),
+		Entry("average request size uses the rates of each direction", diskRates{IOPSRead: 2, IOPSWrite: 4, ReadTrafficBytes: 5 * bytesPerKiB, WriteTrafficBytes: 48 * bytesPerKiB}, "2.00 0.00 2.50 unavailable", "4.00 0.05 12.00 unavailable", "6.00\t\t\tunavailable", "unavailable unavailable"),
+		Entry("idle is zero activity and undefined latency", diskRates{IOPSRead: 0, ReadTrafficBytes: 0, ReadTimesSeconds: 0}, "0.00 0.00 - -", "unavailable unavailable unavailable unavailable", "unavailable\t\t\tunavailable", "unavailable unavailable"),
+		Entry("missing operation rate", diskRates{ReadTimesSeconds: .01}, "unavailable unavailable unavailable unavailable", "unavailable unavailable unavailable unavailable", "unavailable\t\t\tunavailable", "unavailable unavailable"),
+		Entry("missing operation rate preserves throughput", diskRates{ReadTrafficBytes: bytesPerMiB}, "unavailable 1.00 unavailable unavailable", "unavailable unavailable unavailable unavailable", "unavailable\t\t\tunavailable", "unavailable unavailable"),
+		Entry("missing time rate preserves IOPS", diskRates{IOPSRead: 2}, "2.00 unavailable unavailable unavailable", "unavailable unavailable unavailable unavailable", "unavailable\t\t\tunavailable", "unavailable unavailable"),
+		Entry("missing byte rate does not hide latency", diskRates{IOPSRead: 2, ReadTimesSeconds: .004}, "2.00 unavailable unavailable 2.00", "unavailable unavailable unavailable unavailable", "unavailable\t\t\tunavailable", "unavailable unavailable"),
+		Entry("active flushes", diskRates{FlushRequests: 4, FlushTimesSeconds: .02}, "unavailable unavailable unavailable unavailable", "unavailable unavailable unavailable unavailable", "unavailable\t\t\tunavailable", "4.00 5.00"),
+		Entry("idle flushes", diskRates{FlushRequests: 0, FlushTimesSeconds: 0}, "unavailable unavailable unavailable unavailable", "unavailable unavailable unavailable unavailable", "unavailable\t\t\tunavailable", "0.00 -"),
+		Entry("missing flush request rate", diskRates{FlushTimesSeconds: .01}, "unavailable unavailable unavailable unavailable", "unavailable unavailable unavailable unavailable", "unavailable\t\t\tunavailable", "unavailable unavailable"),
+		Entry("missing flush time preserves flush rate", diskRates{FlushRequests: 2}, "unavailable unavailable unavailable unavailable", "unavailable unavailable unavailable unavailable", "unavailable\t\t\tunavailable", "2.00 unavailable"),
+		Entry("nil observation", nil, "unavailable unavailable unavailable unavailable", "unavailable unavailable unavailable unavailable", "unavailable\t\t\tunavailable", "unavailable unavailable"),
+		Entry("idle read and write counters show zero total IOPS and undefined latency", diskRates{IOPSRead: 0, IOPSWrite: 0, ReadTimesSeconds: 0, WriteTimesSeconds: 0}, "0.00 unavailable unavailable -", "0.00 unavailable unavailable -", "0.00\t\t\t-", "unavailable unavailable"),
+		Entry("an idle direction and active flushes do not change the read and write totals", diskRates{IOPSRead: 0, IOPSWrite: 4, ReadTimesSeconds: 0, WriteTimesSeconds: .012, FlushRequests: 2, FlushTimesSeconds: .01}, "0.00 unavailable unavailable -", "4.00 unavailable unavailable 3.00", "4.00\t\t\t3.00", "2.00 5.00"),
+		Entry("missing write time preserves total IOPS but not total latency", diskRates{IOPSRead: 4, IOPSWrite: 2, ReadTimesSeconds: .008}, "4.00 unavailable unavailable 2.00", "2.00 unavailable unavailable unavailable", "6.00\t\t\tunavailable", "unavailable unavailable"),
 	)
 
 	DescribeTable("validate rate series and resource identity", func(change func(model.Vector) model.Vector, expected string, present bool) {
@@ -195,39 +201,50 @@ var _ = Describe("Domain performance from Prometheus", func() {
 		}
 	})
 
-	DescribeTable("use disk aliases for performance and estimated queue depth", func(drive string, rates diskRates, expectedPerformance []string, expectedQueue string) {
+	DescribeTable("use disk aliases for performance and estimated queue depth", func(drive string, rates diskRates, read, write, total, flush, expectedQueue string) {
 		f := newFixture()
 		f.rates = domainRates{drive: rates}
 		out, stderr, err := f.run("inspect", "demo")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(stderr).To(BeEmpty())
-		Expect(out).To(ContainSubstring("Domain performance (Prometheus, lookback 5m0s, evaluated at"))
-		performance, queue, found := strings.Cut(out, "\nEstimated average queue depth (I/O):\n")
+		_, domain, found := strings.Cut(out, "\nDomain performance (Prometheus):\n")
+		Expect(found).To(BeTrue())
+		performance, queue, found := strings.Cut(domain, "\nEstimated average queue depth (I/O):\n")
 		Expect(found).To(BeTrue())
 		lines := normalizedReportLines(strings.TrimSpace(performance))
-		Expect(lines).To(ContainElement("DISK READ IOPS WRITE IOPS TOTAL IOPS READ MiB/s WRITE MiB/s READ KiB/op WRITE KiB/op READ LATENCY ms WRITE LATENCY ms TOTAL LATENCY ms FLUSH OPS/s FLUSH LATENCY ms"))
-		fields := strings.Fields(lines[len(lines)-1])
-		Expect(fields).To(HaveLen(13))
-		Expect(fields[0]).To(Equal("data"))
-		Expect(fields[1:]).To(Equal(expectedPerformance))
+		Expect(lines[0]).To(HavePrefix("Lookback 5m0s, evaluated at "))
+		Expect(lines[1:]).To(Equal([]string{
+			"",
+			"DISK OPERATION IOPS MiB/s KiB/op LATENCY ms",
+			"data read " + read,
+			"write " + write,
+			"total " + total,
+			"",
+			"Flush",
+			"DISK OPS/s LATENCY ms",
+			"data " + flush,
+		}))
+		for _, line := range strings.Split(performance, "\n") {
+			Expect(len(line)).To(BeNumerically("<=", 80), "line wraps in an 80-column terminal: %s", line)
+		}
 		queue, _, _ = strings.Cut(queue, "\nLatency distribution")
 		Expect(normalizedReportLines(strings.TrimSpace(queue))).To(Equal([]string{"DISK READ WRITE TOTAL", "data " + expectedQueue}))
 	},
 		Entry("VMI disk alias with only read rates", "data",
 			diskRates{IOPSRead: 10, ReadTimesSeconds: .02, FlushRequests: 2, FlushTimesSeconds: .01},
-			[]string{"10.00", Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, "2.00", Unavailable, Unavailable, "2.00", "5.00"},
+			"10.00 unavailable unavailable 2.00", "unavailable unavailable unavailable unavailable", "unavailable unavailable", "2.00 5.00",
 			"0.02 unavailable unavailable"),
 		Entry("VMI disk alias with read and write rates", "data",
 			diskRates{IOPSRead: 10, ReadTimesSeconds: .02, IOPSWrite: 2, WriteTimesSeconds: .01, FlushRequests: 2, FlushTimesSeconds: .01},
-			[]string{"10.00", "2.00", "12.00", Unavailable, Unavailable, Unavailable, Unavailable, "2.00", "5.00", "2.50", "2.00", "5.00"},
+			"10.00 unavailable unavailable 2.00", "2.00 unavailable unavailable 5.00", "12.00 2.50", "2.00 5.00",
 			"0.02 0.01 0.03"),
 		Entry("idle disk has a zero estimated queue depth", "data",
 			diskRates{IOPSRead: 0, ReadTimesSeconds: 0, IOPSWrite: 0, WriteTimesSeconds: 0},
-			[]string{"0.00", "0.00", "0.00", Unavailable, Unavailable, Unavailable, Unavailable, "-", "-", "-", Unavailable, Unavailable},
+			"0.00 unavailable unavailable -", "0.00 unavailable unavailable -", "0.00 -", "unavailable unavailable",
 			"0.00 0.00 0.00"),
 		Entry("unmapped target name", "vdb",
 			diskRates{IOPSRead: 10, ReadTimesSeconds: .02, FlushRequests: 2, FlushTimesSeconds: .01},
-			[]string{Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable, Unavailable},
+			"unavailable unavailable unavailable unavailable", "unavailable unavailable unavailable unavailable", "unavailable unavailable", "unavailable unavailable",
 			"unavailable unavailable unavailable"),
 	)
 
@@ -236,7 +253,7 @@ var _ = Describe("Domain performance from Prometheus", func() {
 		f.latencyBuckets, f.latencyStatus = buckets, status
 		out, stderr, err := f.run("inspect", "demo")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(out).To(ContainSubstring("Domain performance (Prometheus, lookback 5m0s, evaluated at"))
+		Expect(out).To(ContainSubstring("Domain performance (Prometheus):\nLookback 5m0s, evaluated at"))
 		Expect(normalizedReportLines(out)).To(ContainElement("data 0.00 0.00 0.00"))
 		if status == 0 {
 			Expect(stderr).To(BeEmpty())

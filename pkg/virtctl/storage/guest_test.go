@@ -266,7 +266,7 @@ var _ = Describe("Guest filesystem metrics", func() {
 		change(f)
 		out, stderr, err := f.run("inspect", "demo")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(out).To(ContainSubstring("Domain performance (Prometheus, lookback"))
+		Expect(out).To(ContainSubstring("Domain performance (Prometheus):\nLookback"))
 		Expect(out).To(ContainSubstring("Guest filesystems (Prometheus, evaluated at"))
 		guest := strings.SplitN(out, "Guest filesystems (Prometheus,", 2)[1]
 		var lines []string
