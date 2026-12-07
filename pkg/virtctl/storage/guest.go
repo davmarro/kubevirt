@@ -47,7 +47,8 @@ type guestLevel struct {
 }
 
 type guestFilesystem struct {
-	device, mount, capacity, used string
+	device, mount            string
+	capacityBytes, usedBytes *float64
 }
 
 func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance) error {
@@ -77,7 +78,7 @@ func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance) er
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 	fmt.Fprintf(w, "\nGuest filesystems (Prometheus, evaluated at %s):\n", at.UTC().Format(time.RFC3339))
-	fmt.Fprintln(w, "DEVICE\tMOUNT POINT\tCAPACITY GiB\tUSED GiB\tVM DISK")
+	fmt.Fprintln(w, "DEVICE\tMOUNT POINT\tCAPACITY GiB\tUSED GiB\tUSED %\tVM DISK")
 	ordered := slices.SortedFunc(maps.Values(filesystems), func(a, b guestFilesystem) int {
 		if a.mount == b.mount {
 			return strings.Compare(a.device, b.device)
@@ -90,13 +91,25 @@ func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance) er
 		if disk == Unresolved {
 			disk, unmapped = "-", true
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", fs.device, fs.mount, fs.capacity, fs.used, disk)
+		usedPercent := Unavailable
+		if fs.capacityBytes != nil && *fs.capacityBytes > 0 && fs.usedBytes != nil {
+			usedPercent = formatRate(*fs.usedBytes / *fs.capacityBytes * 100, true)
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", fs.device, fs.mount,
+			formatGuestGiB(fs.capacityBytes), formatGuestGiB(fs.usedBytes), usedPercent, disk)
 	}
 	if unmapped {
 		fmt.Fprintln(w, `
 VM DISK: "-" means the association is unavailable.`)
 	}
 	return w.Flush()
+}
+
+func formatGuestGiB(value *float64) string {
+	if value == nil {
+		return Unavailable
+	}
+	return formatRate(*value/bytesPerGiB, true)
 }
 
 func (g guestLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, at time.Time) (map[string]guestFilesystem, error) {
@@ -126,16 +139,17 @@ func (g guestLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, a
 			key := fmt.Sprintf("%q:%q", device, mount)
 			row, found := rows[key]
 			if !found {
-				row = guestFilesystem{present(device, NotReported), mount, Unavailable, Unavailable}
+				row = guestFilesystem{device: present(device, NotReported), mount: mount}
 			}
-			field := &row.capacity
+			field := &row.capacityBytes
 			if metric == FilesystemUsed {
-				field = &row.used
+				field = &row.usedBytes
 			}
-			if *field != Unavailable {
+			if *field != nil {
 				return nil, fmt.Errorf("ambiguous filesystem value %s for mount %s", metric, mount)
 			}
-			*field = fmt.Sprintf(metricValueFormat, float64(sample.Value)/bytesPerGiB)
+			value := float64(sample.Value)
+			*field = &value
 			rows[key] = row
 		}
 	}
