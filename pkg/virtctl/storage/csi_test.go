@@ -51,7 +51,7 @@ var _ = Describe("CSI attachment status", func() {
 		out, stderr, err := f.run("inspect", "demo")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(ContainSubstring("CSI ATTACHMENT"))
-		Expect(normalizedReportLines(out)).To(ContainElement("data PVC claim-a demo-class pv-a " + expected))
+		Expect(normalizedReportLines(out)).To(ContainElement("data PVC claim-a demo-class 1Gi pv-a " + expected))
 		Expect(f.attachmentLists).To(Equal(lists))
 		if warning == "" {
 			Expect(stderr).To(BeEmpty())
