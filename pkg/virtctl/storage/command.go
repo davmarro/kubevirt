@@ -66,6 +66,7 @@ type storageCommand struct {
 
 type diskInfo struct {
 	name, source, pvc, pv, driver, pvcStatus, pvStatus, attachment, hostPath, csiVolumeHandle string
+	storageClass                                                                              string
 	hasCSIDriver                                                                              bool
 	pvcUID                                                                                    types.UID
 }
@@ -223,9 +224,9 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	if len(rows) == 0 {
 		fmt.Fprintln(w, "No disks configured.")
 	} else {
-		fmt.Fprintln(w, "DISK\tSOURCE\tPVC\tPV\tCSI DRIVER\tPVC STATUS\tPV STATUS\tCSI ATTACHMENT")
+		fmt.Fprintln(w, "DISK\tSOURCE\tPVC\tSTORAGE CLASS\tPV\tCSI DRIVER\tPVC STATUS\tPV STATUS\tCSI ATTACHMENT")
 		for _, row := range rows {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.name, row.source, row.pvc, row.pv, row.driver, row.pvcStatus, row.pvStatus, row.attachment)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.name, row.source, row.pvc, present(row.storageClass, "-"), row.pv, row.driver, row.pvcStatus, row.pvStatus, row.attachment)
 		}
 		printHostStorage(w, rows)
 		printStorageProvider(w, rows)
@@ -296,6 +297,9 @@ func (s *storageCommand) inspectDisk(cmd *cobra.Command, volume v1.Volume, curre
 	}
 	row.pvcUID = pvc.UID
 	row.pvcStatus = present(string(pvc.Status.Phase), Unknown)
+	if class := pvc.Spec.StorageClassName; class != nil {
+		row.storageClass = *class
+	}
 	if pvc.Spec.VolumeName == "" {
 		return row
 	}

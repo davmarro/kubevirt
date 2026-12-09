@@ -99,7 +99,7 @@ func newFixture() *fixture {
 	}
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "claim-a", Namespace: testNamespace, UID: "claim-uid"},
-		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-a"},
+		Spec:       corev1.PersistentVolumeClaimSpec{StorageClassName: new("demo-class"), VolumeName: "pv-a"},
 		Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
 	}
 	pv := &corev1.PersistentVolume{
@@ -292,7 +292,7 @@ var _ = Describe("Storage inspection", func() {
 		out, stderr, err := f.run("inspect", "demo")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(normalizedReportLines(out)).To(ContainElements(
-			"DISK SOURCE PVC PV CSI DRIVER PVC STATUS PV STATUS CSI ATTACHMENT", expected,
+			"DISK SOURCE PVC STORAGE CLASS PV CSI DRIVER PVC STATUS PV STATUS CSI ATTACHMENT", expected,
 		))
 		if warning == "" {
 			Expect(stderr).NotTo(ContainSubstring("Warning:"))
@@ -300,42 +300,47 @@ var _ = Describe("Storage inspection", func() {
 			Expect(stderr).To(ContainSubstring(warning))
 		}
 	},
-		Entry("bound CSI PVC", func(*fixture) {}, "data PVC claim-a pv-a example.csi.test Bound Bound unavailable", ""),
+		Entry("bound CSI PVC", func(*fixture) {}, "data PVC claim-a demo-class pv-a example.csi.test Bound Bound unavailable", ""),
+		Entry("storage class absent on the PVC", func(f *fixture) {
+			f.pvc.Spec.StorageClassName = nil
+			f.pv.Spec.StorageClassName = "pv-class"
+		}, "data PVC claim-a - pv-a example.csi.test Bound Bound unavailable", ""),
+		Entry("PVC explicitly requests no storage class", func(f *fixture) { f.pvc.Spec.StorageClassName = new("") }, "data PVC claim-a - pv-a example.csi.test Bound Bound unavailable", ""),
 		Entry("PV phase differs from the PVC phase", func(f *fixture) {
 			f.pvc.Status.Phase = corev1.ClaimPending
 			f.pv.Status.Phase = corev1.VolumeAvailable
-		}, "data PVC claim-a pv-a example.csi.test Pending Available unavailable", ""),
-		Entry("PV phase is absent", func(f *fixture) { f.pv.Status.Phase = "" }, "data PVC claim-a pv-a example.csi.test Bound unknown unavailable", ""),
-		Entry("unbound PVC", func(f *fixture) { f.pvc.Spec.VolumeName = ""; f.pvc.Status.Phase = corev1.ClaimPending }, "data PVC claim-a - - Pending - unavailable", ""),
-		Entry("non-CSI PV", func(f *fixture) { f.pv.Spec.CSI = nil }, "data PVC claim-a pv-a not CSI Bound Bound not applicable", ""),
-		Entry("missing PVC", func(f *fixture) { f.pvc = nil }, "data PVC claim-a - - unavailable - unavailable", "cannot read PVC"),
-		Entry("missing PV", func(f *fixture) { f.pv = nil }, "data PVC claim-a pv-a unavailable Bound unavailable unavailable", "cannot read PV"),
-		Entry("mismatched PV claim reference", func(f *fixture) { f.pv.Spec.ClaimRef.UID = "another-claim" }, "data PVC claim-a pv-a unresolved Bound unresolved unavailable", "claim reference does not match"),
-		Entry("DataVolume with a different claim name", func(f *fixture) { useDataVolume(f, "import-a", "claim-a") }, "data DataVolume claim-a pv-a example.csi.test Bound Bound unavailable", ""),
-		Entry("DataVolume default claim name", func(f *fixture) { useDataVolume(f, "claim-a", "") }, "data DataVolume claim-a pv-a example.csi.test Bound Bound unavailable", ""),
-		Entry("missing DataVolume", func(f *fixture) { useDataVolume(f, "import-a", ""); f.dv = nil }, "data DataVolume - - - unresolved - unavailable", "cannot resolve DataVolume"),
+		}, "data PVC claim-a demo-class pv-a example.csi.test Pending Available unavailable", ""),
+		Entry("PV phase is absent", func(f *fixture) { f.pv.Status.Phase = "" }, "data PVC claim-a demo-class pv-a example.csi.test Bound unknown unavailable", ""),
+		Entry("unbound PVC", func(f *fixture) { f.pvc.Spec.VolumeName = ""; f.pvc.Status.Phase = corev1.ClaimPending }, "data PVC claim-a demo-class - - Pending - unavailable", ""),
+		Entry("non-CSI PV", func(f *fixture) { f.pv.Spec.CSI = nil }, "data PVC claim-a demo-class pv-a not CSI Bound Bound not applicable", ""),
+		Entry("missing PVC", func(f *fixture) { f.pvc = nil }, "data PVC claim-a - - - unavailable - unavailable", "cannot read PVC"),
+		Entry("missing PV", func(f *fixture) { f.pv = nil }, "data PVC claim-a demo-class pv-a unavailable Bound unavailable unavailable", "cannot read PV"),
+		Entry("mismatched PV claim reference", func(f *fixture) { f.pv.Spec.ClaimRef.UID = "another-claim" }, "data PVC claim-a demo-class pv-a unresolved Bound unresolved unavailable", "claim reference does not match"),
+		Entry("DataVolume with a different claim name", func(f *fixture) { useDataVolume(f, "import-a", "claim-a") }, "data DataVolume claim-a demo-class pv-a example.csi.test Bound Bound unavailable", ""),
+		Entry("DataVolume default claim name", func(f *fixture) { useDataVolume(f, "claim-a", "") }, "data DataVolume claim-a demo-class pv-a example.csi.test Bound Bound unavailable", ""),
+		Entry("missing DataVolume", func(f *fixture) { useDataVolume(f, "import-a", ""); f.dv = nil }, "data DataVolume - - - - unresolved - unavailable", "cannot resolve DataVolume"),
 		Entry("current claim from VMI status", func(f *fixture) {
 			f.vmi.Spec.Volumes[0].PersistentVolumeClaim.ClaimName = "old-claim"
 			f.vmi.Status.VolumeStatus = []v1.VolumeStatus{{Name: "data", PersistentVolumeClaimInfo: &v1.PersistentVolumeClaimInfo{ClaimName: "claim-a"}}}
-		}, "data PVC claim-a pv-a example.csi.test Bound Bound unavailable", ""),
+		}, "data PVC claim-a demo-class pv-a example.csi.test Bound Bound unavailable", ""),
 		Entry("DataVolume removed after population", func(f *fixture) {
 			useDataVolume(f, "import-a", "")
 			f.dv = nil
 			f.vmi.Status.VolumeStatus = []v1.VolumeStatus{{Name: "data", PersistentVolumeClaimInfo: &v1.PersistentVolumeClaimInfo{ClaimName: "claim-a"}}}
-		}, "data DataVolume claim-a pv-a example.csi.test Bound Bound unavailable", ""),
+		}, "data DataVolume claim-a demo-class pv-a example.csi.test Bound Bound unavailable", ""),
 		Entry("ephemeral PVC backing", func(f *fixture) {
 			f.vmi.Spec.Volumes[0].VolumeSource = v1.VolumeSource{Ephemeral: &v1.EphemeralVolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "claim-a"}}}
-		}, "data ephemeral PVC claim-a pv-a example.csi.test Bound Bound unavailable", ""),
+		}, "data ephemeral PVC claim-a demo-class pv-a example.csi.test Bound Bound unavailable", ""),
 		Entry("container disk", func(f *fixture) {
 			f.vmi.Spec.Volumes[0].VolumeSource = v1.VolumeSource{ContainerDisk: &v1.ContainerDiskSource{Image: "example/disk"}}
-		}, "data containerDisk - - - not applicable - not applicable", ""),
+		}, "data containerDisk - - - - not applicable - not applicable", ""),
 		Entry("cloud-init disk", func(f *fixture) {
 			f.vmi.Spec.Volumes[0].VolumeSource = v1.VolumeSource{CloudInitNoCloud: &v1.CloudInitNoCloudSource{UserData: "test"}}
-		}, "data cloud-init - - - not applicable - not applicable", ""),
-		Entry("disk without a matching volume", func(f *fixture) { f.vmi.Spec.Volumes = nil }, "data volume missing - - - unresolved - unavailable", ""),
-		Entry("denied PVC access", func(f *fixture) { f.fail = "persistentvolumeclaims" }, "data PVC claim-a - - unavailable - unavailable", "forbidden"),
-		Entry("denied PV access", func(f *fixture) { f.fail = "persistentvolumes" }, "data PVC claim-a pv-a unavailable Bound unavailable unavailable", "forbidden"),
-		Entry("denied DataVolume access", func(f *fixture) { useDataVolume(f, "import-a", "claim-a"); f.fail = "datavolumes" }, "data DataVolume - - - unresolved - unavailable", "forbidden"),
+		}, "data cloud-init - - - - not applicable - not applicable", ""),
+		Entry("disk without a matching volume", func(f *fixture) { f.vmi.Spec.Volumes = nil }, "data volume missing - - - - unresolved - unavailable", ""),
+		Entry("denied PVC access", func(f *fixture) { f.fail = "persistentvolumeclaims" }, "data PVC claim-a - - - unavailable - unavailable", "forbidden"),
+		Entry("denied PV access", func(f *fixture) { f.fail = "persistentvolumes" }, "data PVC claim-a demo-class pv-a unavailable Bound unavailable unavailable", "forbidden"),
+		Entry("denied DataVolume access", func(f *fixture) { useDataVolume(f, "import-a", "claim-a"); f.fail = "datavolumes" }, "data DataVolume - - - - unresolved - unavailable", "forbidden"),
 	)
 
 	DescribeTable("show the PV host path for each disk", func(change func(*fixture), expected []string) {
