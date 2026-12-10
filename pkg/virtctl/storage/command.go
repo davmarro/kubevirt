@@ -21,6 +21,7 @@ package storage
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -55,6 +56,10 @@ const CurrentVMI = "current VMI"
 const NotAvailable = "not available"
 const NotReported = "not reported"
 const VolumeMissing = "volume missing"
+const (
+	detailsFlag = "details"
+	diskFlag    = "disk"
+)
 
 type storageCommand struct {
 	client        kubecli.KubevirtClient
@@ -62,6 +67,8 @@ type storageCommand struct {
 	prometheusURL string
 	prometheusCA  string
 	hostDevices   map[string]string
+	disk          string
+	details       bool
 }
 
 type diskInfo struct {
@@ -81,9 +88,10 @@ func NewCommand() *cobra.Command {
 	storageCommand := newStorageCommand()
 	inspect := &cobra.Command{
 		Use:   "inspect [VM]",
-		Short: "List namespace VMs or inspect the disks of one VM.",
+		Short: "List namespace VMs, list a VM's disks or inspect one disk.",
 		Example: `  {{ProgramName}} storage inspect -n my-namespace
-  {{ProgramName}} storage inspect my-vm -n my-namespace`,
+  {{ProgramName}} storage inspect my-vm -n my-namespace
+  {{ProgramName}} storage inspect my-vm -n my-namespace --disk data --host-device data=vda --prometheus-url http://127.0.0.1:9090`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: storageCommand.run,
 	}
@@ -91,6 +99,8 @@ func NewCommand() *cobra.Command {
 	inspect.Flags().StringVar(&storageCommand.prometheusURL, prometheusURLFlag, "", "Prometheus-compatible base URL for monitoring metrics.")
 	inspect.Flags().StringVar(&storageCommand.prometheusCA, prometheusCAFlag, "", "CA certificate file for the monitoring endpoint (default: system trust).")
 	inspect.Flags().StringToStringVar(&storageCommand.hostDevices, hostDeviceFlag, nil, "Explicit VM disk to node-exporter device mappings, e.g. data=vda.")
+	inspect.Flags().StringVar(&storageCommand.disk, diskFlag, "", "Inspect only the disk with this VM disk name.")
+	inspect.Flags().BoolVar(&storageCommand.details, detailsFlag, false, "Show the complete report for the VM or selected disk.")
 	cmd.AddCommand(inspect)
 	return cmd
 }
@@ -100,8 +110,26 @@ func newStorageCommand() *storageCommand {
 }
 
 func (s *storageCommand) run(cmd *cobra.Command, args []string) error {
-	if len(args) == 0 && len(s.hostDevices) > 0 {
-		return fmt.Errorf("--%s requires a VM name", hostDeviceFlag)
+	if cmd.Flags().Changed(diskFlag) {
+		if len(args) == 0 {
+			return fmt.Errorf("--%s requires a VM name", diskFlag)
+		}
+		if strings.TrimSpace(s.disk) == "" {
+			return fmt.Errorf("--%s requires a disk name", diskFlag)
+		}
+	}
+	if len(s.hostDevices) > 0 {
+		if len(args) == 0 {
+			return fmt.Errorf("--%s requires a VM name", hostDeviceFlag)
+		}
+		if s.disk == "" && !s.details {
+			return fmt.Errorf("--%s requires --%s or --%s", hostDeviceFlag, diskFlag, detailsFlag)
+		}
+		for name := range s.hostDevices {
+			if s.disk != "" && name != s.disk {
+				return fmt.Errorf("--%s must map the selected disk %q", hostDeviceFlag, s.disk)
+			}
+		}
 	}
 	var err error
 	s.client, s.namespace, _, err = clientconfig.ClientAndNamespaceFromContext(cmd.Context())
@@ -181,7 +209,7 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	}
 
 	osImage, kernel := NotAvailable, NotAvailable
-	if vmi != nil && !vmi.IsFinal() && vmi.Status.NodeName != "" {
+	if s.details && vmi != nil && !vmi.IsFinal() && vmi.Status.NodeName != "" {
 		node, err := s.client.CoreV1().Nodes().Get(ctx, vmi.Status.NodeName, metav1.GetOptions{})
 		if err != nil {
 			cmd.PrintErrf("Warning: cannot read node %s: %v\n", vmi.Status.NodeName, err)
@@ -205,12 +233,18 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	}
 	rows := make([]diskInfo, 0, len(spec.Domain.Devices.Disks))
 	for _, disk := range spec.Domain.Devices.Disks {
+		if s.disk != "" && disk.Name != s.disk {
+			continue
+		}
 		volume, found := volumes[disk.Name]
 		if !found {
 			rows = append(rows, diskInfo{name: disk.Name, source: VolumeMissing, pvc: "-", pv: "-", driver: "-", pvcStatus: Unresolved, pvStatus: "-", attachment: Unavailable})
 			continue
 		}
 		rows = append(rows, s.inspectDisk(cmd, volume, claims[disk.Name]))
+	}
+	if len(rows) == 0 && s.disk != "" {
+		return fmt.Errorf("disk %q is not configured on VM %s/%s", s.disk, s.namespace, name)
 	}
 	if err := validateHostDevices(s.hostDevices, rows); err != nil {
 		return err
@@ -220,37 +254,64 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	sort.Slice(rows, func(i, j int) bool { return rows[i].name < rows[j].name })
 
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-	fmt.Fprintf(w, "VM: %s/%s\nVMI phase: %s\nDisk configuration: %s\nNode: %s\nNode OS: %s\nKernel: %s\n\n", s.namespace, name, phase, configuration, nodeName, osImage, kernel)
-	if len(rows) == 0 {
-		fmt.Fprintln(w, "No disks configured.")
+	if s.details {
+		fmt.Fprintf(w, "VM: %s/%s\nVMI phase: %s\nDisk configuration: %s\nNode: %s\nNode OS: %s\nKernel: %s\n\n", s.namespace, name, phase, configuration, nodeName, osImage, kernel)
 	} else {
+		fmt.Fprintf(w, "VM: %s/%s (%s)\nNode: %s\n", s.namespace, name, phase, nodeName)
+		if configuration != CurrentVMI {
+			fmt.Fprintf(w, "Disk configuration: %s\n", configuration)
+		}
+		fmt.Fprintln(w)
+	}
+	switch {
+	case len(rows) == 0:
+		fmt.Fprintln(w, "No disks configured.")
+	case s.details:
 		fmt.Fprintln(w, "DISK\tSOURCE\tPVC\tSTORAGE CLASS\tPVC CAPACITY\tPV\tCSI DRIVER\tPVC STATUS\tPV STATUS\tCSI ATTACHMENT")
 		for _, row := range rows {
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.name, row.source, row.pvc, present(row.storageClass, "-"), present(row.pvcCapacity, "-"), row.pv, row.driver, row.pvcStatus, row.pvStatus, row.attachment)
 		}
 		printHostStorage(w, rows)
 		printStorageProvider(w, rows)
+	default:
+		fmt.Fprintln(w, "DISK\tSOURCE\tPVC\tPVC STATUS\tPV STATUS\tCSI ATTACHMENT")
+		for _, row := range rows {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", row.name, row.source, row.pvc, row.pvcStatus, row.pvStatus, row.attachment)
+		}
 	}
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	if err := csi.printVolumeWarnings(cmd, vmi, rows); err != nil {
+	var activePods map[types.UID]string
+	if s.disk == "" && vmi != nil && !vmi.IsFinal() {
+		activePods = vmi.Status.ActivePods
+	}
+	if err := csi.printVolumeWarnings(cmd, rows, activePods); err != nil {
 		return err
 	}
-	if s.prometheusURL != "" && vmiRunningOnNode(vmi) && len(rows) > 0 {
-		cmd.Println("\nRates and means use the lookback. IN-FLIGHT I/O is the latest sample.")
+	if s.disk == "" && !s.details {
+		return nil
 	}
-	source := newPrometheusSource(s.prometheusURL, s.prometheusCA, s.client.Config)
+	var source *prometheusSource
+	if s.details || s.prometheusURL != "" {
+		source = newPrometheusSource(s.prometheusURL, s.prometheusCA, s.client.Config)
+	}
 	host := hostLevel{source: source, devices: s.hostDevices}
-	if err := host.print(cmd, vmi, rows); err != nil {
+	domain := domainLevel{source: source, disk: s.disk}
+	if s.details {
+		if s.prometheusURL != "" && vmiRunningOnNode(vmi) && len(rows) > 0 {
+			cmd.Println("\nRates and means use the lookback. IN-FLIGHT I/O is the latest sample.")
+		}
+		if err := host.print(cmd, vmi, rows); err != nil {
+			return err
+		}
+		if err := domain.print(cmd, vmi, rows); err != nil {
+			return err
+		}
+	} else if err := printPerformanceSummary(cmd, vmi, rows[0], domain, host); err != nil {
 		return err
 	}
-	domain := domainLevel{source: source}
-	guest := guestLevel{source: source, client: s.client}
-	if err := domain.print(cmd, vmi, rows); err != nil {
-		return err
-	}
-	return guest.print(cmd, vmi)
+	return guestLevel{source: source, client: s.client}.print(cmd, vmi, s.disk, s.details)
 }
 
 func (s *storageCommand) inspectDisk(cmd *cobra.Command, volume v1.Volume, currentClaim string) diskInfo {

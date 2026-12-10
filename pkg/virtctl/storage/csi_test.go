@@ -48,7 +48,7 @@ var _ = Describe("CSI attachment status", func() {
 		f.attachments = []*storagev1.VolumeAttachment{attachment}
 		change(f, attachment)
 
-		out, stderr, err := f.run("inspect", "demo")
+		out, stderr, err := f.run("inspect", "demo", "--details")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(ContainSubstring("CSI ATTACHMENT"))
 		Expect(normalizedReportLines(out)).To(ContainElement("data PVC claim-a demo-class 1Gi pv-a " + expected))
@@ -145,7 +145,7 @@ var _ = Describe("Volume warnings", func() {
 				change(f, older, newer)
 			}
 
-			out, stderr, err := f.run("inspect", "demo")
+			out, stderr, err := f.run("inspect", "demo", "--details")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(out).To(ContainSubstring("DISK"))
 			Expect(f.eventLists).To(Equal(lists))
@@ -250,7 +250,7 @@ var _ = Describe("Volume warnings", func() {
 				change(f, attach, mount)
 			}
 
-			out, stderr, err := f.run("inspect", "demo")
+			out, stderr, err := f.run("inspect", "demo", "--details")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(stderr).To(BeEmpty())
 			Expect(f.eventLists).To(Equal(1))

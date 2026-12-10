@@ -33,9 +33,14 @@ import (
 	v1 "kubevirt.io/api/core/v1"
 )
 
-const domainLatencyBucketMetric = kubevirtVmiStoragePrefix + "io_latency_seconds_bucket"
+const (
+	domainLatencyBucketMetric = kubevirtVmiStoragePrefix + "io_latency_seconds_bucket"
+	readOperation             = "read"
+	writeOperation            = "write"
+	flushOperation            = "flush"
+)
 
-var latencyOperations = []string{"read", "write", "flush"}
+var latencyOperations = []string{readOperation, writeOperation, flushOperation}
 
 type latencyDiskOperation struct {
 	disk, operation string
@@ -44,6 +49,7 @@ type latencyDiskOperation struct {
 type latencyInterval struct {
 	label       string
 	completions float64
+	upperBound  float64
 }
 
 func (d domainLevel) queryLatencyDistribution(ctx context.Context, vmi *v1.VirtualMachineInstance, disks []diskInfo, at time.Time, window time.Duration) (map[latencyDiskOperation][]latencyInterval, error) {
@@ -51,7 +57,7 @@ func (d domainLevel) queryLatencyDistribution(ctx context.Context, vmi *v1.Virtu
 		return nil, nil
 	}
 
-	selector := fmt.Sprintf("%s{%s,%s!=\"\",operation=~%q}", domainLatencyBucketMetric, vmiMetricSelector(vmi), driveLabel, strings.Join(latencyOperations, "|"))
+	selector := fmt.Sprintf("%s{%s,%s,operation=~%q}", domainLatencyBucketMetric, vmiMetricSelector(vmi), d.driveSelector(), strings.Join(latencyOperations, "|"))
 	increase := fmt.Sprintf("increase(%s[%ds])", selector, int64(window.Seconds()))
 	vector, err := d.source.queryVector(ctx, domainLatencyBucketMetric, recentSampleQuery(increase, selector, monitoringMaxAge), at)
 	if err != nil {
@@ -119,7 +125,7 @@ func latencyIntervals(samples model.Vector) []latencyInterval {
 			case math.IsInf(upper, 1):
 				label = fmt.Sprintf("> %g", lower*millisecondsPerSecond)
 			}
-			intervals = append(intervals, latencyInterval{label, completions})
+			intervals = append(intervals, latencyInterval{label: label, completions: completions, upperBound: upper})
 		}
 		lower, previousCount = upper, max(previousCount, count)
 	}

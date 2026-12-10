@@ -183,7 +183,7 @@ var _ = Describe("Guest filesystem metrics", func() {
 	DescribeTable("display Guest context independently of Domain disk metrics", func(change func(*fixture), expected, warning, agentStatus string) {
 		f := newFixture()
 		change(f)
-		out, stderr, err := f.run("inspect", "demo")
+		out, stderr, err := f.run("inspect", "demo", "--details")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(ContainSubstring("VM: storage-test/demo"))
 		Expect(out).To(ContainSubstring(expected))
@@ -246,7 +246,7 @@ var _ = Describe("Guest filesystem metrics", func() {
 	DescribeTable("map guest filesystems by explicit disk serials", func(change func(*v1.VirtualMachineInstance, *v1.VirtualMachineInstanceFileSystemList), expected string) {
 		vmi, info := newFixture().vmi, testFilesystemInfo()
 		change(vmi, &info)
-		Expect(guestDiskNames(vmi, info, "vdb", "/data")).To(Equal(expected))
+		Expect(present(strings.Join(guestDiskNames(vmi, info, "vdb", "/data"), ","), Unresolved)).To(Equal(expected))
 	},
 		Entry("matching serial", func(*v1.VirtualMachineInstance, *v1.VirtualMachineInstanceFileSystemList) {}, "data"),
 		Entry("guest name differs from target", func(v *v1.VirtualMachineInstance, _ *v1.VirtualMachineInstanceFileSystemList) {
@@ -296,7 +296,7 @@ var _ = Describe("Guest filesystem metrics", func() {
 	DescribeTable("display disk association while preserving filesystem values", func(change func(*fixture), expectedRows []string, warning string, legend bool) {
 		f := newFixture()
 		change(f)
-		out, stderr, err := f.run("inspect", "demo")
+		out, stderr, err := f.run("inspect", "demo", "--details")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(ContainSubstring("Domain performance (Prometheus):\nLookback"))
 		Expect(out).To(ContainSubstring("Guest filesystems (Prometheus, evaluated at"))
@@ -382,7 +382,7 @@ var _ = Describe("Guest filesystem metrics", func() {
 		cmd.SetOut(&bytes.Buffer{})
 		cmd.SetErr(&bytes.Buffer{})
 		level := guestLevel{source: testPrometheusSource(server.URL)}
-		err := level.print(cmd, newFixture().vmi)
+		err := level.print(cmd, newFixture().vmi, "", true)
 		Expect(err).To(MatchError(context.Canceled))
 	}, Entry("before query", true), Entry("during query", false))
 })

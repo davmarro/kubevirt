@@ -53,12 +53,16 @@ type guestFilesystem struct {
 	capacityBytes, usedBytes *float64
 }
 
-func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance) error {
+func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disk string, details bool) error {
 	if !vmiRunningOnNode(vmi) {
 		cmd.Println("\nGuest filesystems: unavailable (VMI is not running on a node).")
 		return nil
 	}
 	agentStatus := guestAgentStatus(vmi)
+	if g.source == nil {
+		cmd.Printf("\nGuest filesystems: unavailable (set --%s).\nGuest agent: %s\n", prometheusURLFlag, agentStatus)
+		return nil
+	}
 	at := time.Now()
 	filesystems, err := g.query(cmd.Context(), vmi, at)
 	if err != nil {
@@ -81,27 +85,44 @@ func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance) er
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 	fmt.Fprintf(w, "\nGuest filesystems (Prometheus, evaluated at %s):\nGuest agent: %s\n", at.UTC().Format(time.RFC3339), agentStatus)
-	fmt.Fprintln(w, "DEVICE\tMOUNT POINT\tFSTYPE\tCAPACITY GiB\tUSED GiB\tUSED %\tVM DISK")
 	ordered := slices.SortedFunc(maps.Values(filesystems), func(a, b guestFilesystem) int {
 		if a.mount == b.mount {
 			return strings.Compare(a.device, b.device)
 		}
 		return strings.Compare(a.mount, b.mount)
 	})
-	unmapped := false
+	var printed, unmapped bool
 	for _, fs := range ordered {
-		disk := guestDiskNames(vmi, info, fs.device, fs.mount)
-		if disk == Unresolved {
-			disk, unmapped = "-", true
+		names := guestDiskNames(vmi, info, fs.device, fs.mount)
+		if disk != "" && !slices.Contains(names, disk) {
+			continue
+		}
+		if !printed {
+			if details {
+				fmt.Fprintln(w, "DEVICE\tMOUNT POINT\tFSTYPE\tCAPACITY GiB\tUSED GiB\tUSED %\tVM DISK")
+			} else {
+				fmt.Fprintln(w, "MOUNT POINT\tUSED %\tVM DISK")
+			}
+			printed = true
+		}
+		diskNames := strings.Join(names, ",")
+		if len(names) == 0 {
+			diskNames, unmapped = "-", true
 		}
 		usedPercent := Unavailable
 		if fs.capacityBytes != nil && *fs.capacityBytes > 0 && fs.usedBytes != nil {
 			usedPercent = formatRate(*fs.usedBytes / *fs.capacityBytes * 100, true)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", fs.device, fs.mount, present(fs.fsType, Unavailable),
-			formatGuestGiB(fs.capacityBytes), formatGuestGiB(fs.usedBytes), usedPercent, disk)
+		if details {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", fs.device, fs.mount, present(fs.fsType, Unavailable),
+				formatGuestGiB(fs.capacityBytes), formatGuestGiB(fs.usedBytes), usedPercent, diskNames)
+		} else {
+			fmt.Fprintf(w, "%s\t%s\t%s\n", fs.mount, usedPercent, diskNames)
+		}
 	}
-	if unmapped {
+	if !printed {
+		fmt.Fprintf(w, "No guest filesystems mapped to disk %s.\n", disk)
+	} else if unmapped {
 		fmt.Fprintln(w, `
 VM DISK: "-" means the association is unavailable.`)
 	}
@@ -188,7 +209,7 @@ func (g guestLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, a
 }
 
 // Guest filesystem serials identify backing disks even when device names differ.
-func guestDiskNames(vmi *v1.VirtualMachineInstance, info v1.VirtualMachineInstanceFileSystemList, device, mount string) string {
+func guestDiskNames(vmi *v1.VirtualMachineInstance, info v1.VirtualMachineInstanceFileSystemList, device, mount string) []string {
 	serials := map[string]string{}
 	for _, disk := range vmi.Spec.Domain.Devices.Disks {
 		if disk.Serial != "" {
@@ -206,20 +227,17 @@ func guestDiskNames(vmi *v1.VirtualMachineInstance, info v1.VirtualMachineInstan
 			continue
 		}
 		if found || len(fs.Disk) == 0 {
-			return Unresolved
+			return nil
 		}
 		found = true
 		for _, disk := range fs.Disk {
 			name := serials[disk.Serial]
 			if name == "" || name == Unresolved {
-				return Unresolved
+				return nil
 			}
 			names = append(names, name)
 		}
 	}
-	if len(names) == 0 {
-		return Unresolved
-	}
 	sort.Strings(names)
-	return strings.Join(slices.Compact(names), ",")
+	return slices.Compact(names)
 }

@@ -96,7 +96,7 @@ var _ = Describe("Domain performance from Prometheus", func() {
 	DescribeTable("validate rate series and resource identity", func(change func(model.Vector) model.Vector, expected string, present bool) {
 		vector := change(model.Vector{rateSample("data", 10)})
 		rates := domainRates{}
-		err := addDomainRates(rates, vector, IOPSRead, newFixture().vmi)
+		err := (domainLevel{}).addRates(rates, vector, IOPSRead, newFixture().vmi)
 		if expected != "" {
 			Expect(err).To(MatchError(ContainSubstring(expected)))
 		} else {
@@ -129,7 +129,7 @@ var _ = Describe("Domain performance from Prometheus", func() {
 	DescribeTable("preserve resource inspection when monitoring is unavailable", func(change func(*fixture), warning string) {
 		f := newFixture()
 		change(f)
-		out, stderr, err := f.run("inspect", "demo")
+		out, stderr, err := f.run("inspect", "demo", "--details")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(ContainSubstring("example.csi.test"))
 		Expect(out).To(ContainSubstring("Domain performance (Prometheus): unavailable"))
@@ -174,7 +174,7 @@ var _ = Describe("Domain performance from Prometheus", func() {
 		}, monitoringWindow),
 	)
 
-	It("queries all eight counters at one evaluation time, with rates, identity and freshness filters", func() {
+	DescribeTable("queries all eight counters at one evaluation time, with rates, identity and freshness filters", func(disk, matcher string) {
 		at := time.Now().Truncate(time.Second)
 		times := []string{}
 		queries := []string{}
@@ -183,10 +183,14 @@ var _ = Describe("Domain performance from Prometheus", func() {
 			Expect(r.ParseForm()).To(Succeed())
 			queries = append(queries, r.Form.Get("query"))
 			times = append(times, r.Form.Get("time"))
-			writeRates(w, r, domainRates{"data": diskRates{IOPSRead: 4, ReadTimesSeconds: .008, FlushRequests: 2, FlushTimesSeconds: .01}})
+			data := domainRates{"data": diskRates{IOPSRead: 4, ReadTimesSeconds: .008, FlushRequests: 2, FlushTimesSeconds: .01}}
+			if disk != "" {
+				data["other"] = diskRates{IOPSRead: -1}
+			}
+			writeRates(w, r, data)
 		}))
 		defer server.Close()
-		level := domainLevel{source: testPrometheusSource(server.URL)}
+		level := domainLevel{source: testPrometheusSource(server.URL), disk: disk}
 		rates, err := level.query(context.Background(), newFixture().vmi, at, monitoringWindow)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rates["data"]).To(Equal(diskRates{IOPSRead: 4, ReadTimesSeconds: .008, FlushRequests: 2, FlushTimesSeconds: .01}))
@@ -194,17 +198,20 @@ var _ = Describe("Domain performance from Prometheus", func() {
 		Expect(times).To(HaveLen(8))
 		for i, q := range queries {
 			Expect(q).To(HavePrefix("rate(kubevirt_vmi_storage_"))
-			Expect(q).To(ContainSubstring(`namespace="storage-test",name="demo",node="worker-a",drive!=""`))
+			Expect(q).To(ContainSubstring(`namespace="storage-test",name="demo",node="worker-a",` + matcher))
 			Expect(q).To(ContainSubstring("[300s]) and present_over_time("))
 			Expect(q).To(HaveSuffix("[120s])"))
 			Expect(times[i]).To(Equal(times[0]))
 		}
-	})
+	},
+		Entry("whole VM", "", `drive!=""`),
+		Entry("selected disk", "data", `drive="data"`),
+	)
 
 	DescribeTable("use disk aliases for performance and estimated queue depth", func(drive string, rates diskRates, read, write, total, flush, expectedQueue string) {
 		f := newFixture()
 		f.rates = domainRates{drive: rates}
-		out, stderr, err := f.run("inspect", "demo")
+		out, stderr, err := f.run("inspect", "demo", "--details")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(stderr).To(BeEmpty())
 		Expect(strings.Count(out, "Rates and means use the lookback. IN-FLIGHT I/O is the latest sample.")).To(Equal(1))
@@ -252,7 +259,7 @@ var _ = Describe("Domain performance from Prometheus", func() {
 	DescribeTable("report the Domain latency distribution from classic Prometheus buckets", func(buckets model.Vector, status int, expected []string) {
 		f := newFixture()
 		f.latencyBuckets, f.latencyStatus = buckets, status
-		out, stderr, err := f.run("inspect", "demo")
+		out, stderr, err := f.run("inspect", "demo", "--details")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(ContainSubstring("Domain performance (Prometheus):\nLookback 5m0s, evaluated at"))
 		Expect(normalizedReportLines(out)).To(ContainElement("data 0.00 0.00 0.00"))

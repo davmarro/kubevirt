@@ -45,9 +45,15 @@ const (
 
 type domainLevel struct {
 	source *prometheusSource
+	disk   string
 }
 
 type domainRates map[string]diskRates
+
+type domainPerformance struct {
+	rates         domainRates
+	distributions map[latencyDiskOperation][]latencyInterval
+}
 
 func (d domainLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disks []diskInfo) error {
 	if len(disks) == 0 {
@@ -59,24 +65,13 @@ func (d domainLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, d
 	}
 	at := time.Now()
 	window := vmiMetricsWindow(vmi, at)
-	ctx, cancel := context.WithTimeout(cmd.Context(), monitoringTimeout)
-	defer cancel()
-	rates, err := d.query(ctx, vmi, at, window)
+	performance, err := d.collect(cmd, vmi, disks, at, window)
 	if err != nil {
-		if cmd.Context().Err() != nil {
-			return cmd.Context().Err()
-		}
-		cmd.PrintErrf("Warning: Domain metrics unavailable: %v\n", err)
+		return err
 	}
-	distributions, histogramErr := d.queryLatencyDistribution(ctx, vmi, disks, at, window)
-	if cmd.Context().Err() != nil {
-		return cmd.Context().Err()
-	}
-	if histogramErr != nil && err == nil {
-		cmd.PrintErrf("Warning: Domain latency distribution unavailable: %v\n", histogramErr)
-	}
+	rates := performance.rates
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-	if err == nil {
+	if rates != nil {
 		fmt.Fprintf(w, "\nDomain performance (Prometheus):\nLookback %s, evaluated at %s\n", window, at.UTC().Format(time.RFC3339))
 	} else {
 		fmt.Fprintln(w, "\nDomain performance (Prometheus): unavailable")
@@ -105,8 +100,28 @@ func (d domainLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, d
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", disk.name,
 			formatRate(read, hasRead), formatRate(write, hasWrite), formatRate(read+write, hasRead && hasWrite))
 	}
-	printLatencyDistribution(w, disks, distributions)
+	printLatencyDistribution(w, disks, performance.distributions)
 	return w.Flush()
+}
+
+func (d domainLevel) collect(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disks []diskInfo, at time.Time, window time.Duration) (domainPerformance, error) {
+	ctx, cancel := context.WithTimeout(cmd.Context(), monitoringTimeout)
+	defer cancel()
+	rates, err := d.query(ctx, vmi, at, window)
+	if err != nil {
+		if cmd.Context().Err() != nil {
+			return domainPerformance{}, cmd.Context().Err()
+		}
+		cmd.PrintErrf("Warning: Domain metrics unavailable: %v\n", err)
+	}
+	distributions, histogramErr := d.queryLatencyDistribution(ctx, vmi, disks, at, window)
+	if cmd.Context().Err() != nil {
+		return domainPerformance{}, cmd.Context().Err()
+	}
+	if histogramErr != nil && err == nil {
+		cmd.PrintErrf("Warning: Domain latency distribution unavailable: %v\n", histogramErr)
+	}
+	return domainPerformance{rates: rates, distributions: distributions}, nil
 }
 
 func (d domainLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, at time.Time, window time.Duration) (domainRates, error) {
@@ -118,11 +133,11 @@ func (d domainLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, 
 	}
 	rates := domainRates{}
 	for _, metric := range []string{IOPSRead, IOPSWrite, ReadTrafficBytes, WriteTrafficBytes, ReadTimesSeconds, WriteTimesSeconds, FlushRequests, FlushTimesSeconds} {
-		vector, err := d.source.queryVector(ctx, kubevirtVmiStoragePrefix+metric, domainQuery(metric, vmi, window), at)
+		vector, err := d.source.queryVector(ctx, kubevirtVmiStoragePrefix+metric, d.rateQuery(metric, vmi, window), at)
 		if err != nil {
 			return nil, err
 		}
-		if err := addDomainRates(rates, vector, metric, vmi); err != nil {
+		if err := d.addRates(rates, vector, metric, vmi); err != nil {
 			return nil, err
 		}
 	}
@@ -132,16 +147,23 @@ func (d domainLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, 
 	return rates, nil
 }
 
-func domainQuery(metric string, vmi *v1.VirtualMachineInstance, window time.Duration) string {
-	selector := fmt.Sprintf("%s%s{%s,%s!=\"\"}", kubevirtVmiStoragePrefix, metric, vmiMetricSelector(vmi), driveLabel)
+func (d domainLevel) driveSelector() string {
+	if d.disk == "" {
+		return driveLabel + `!=""`
+	}
+	return fmt.Sprintf("%s=%q", driveLabel, d.disk)
+}
+
+func (d domainLevel) rateQuery(metric string, vmi *v1.VirtualMachineInstance, window time.Duration) string {
+	selector := fmt.Sprintf("%s%s{%s,%s}", kubevirtVmiStoragePrefix, metric, vmiMetricSelector(vmi), d.driveSelector())
 	return rateQuery(selector, window)
 }
 
-func addDomainRates(rates domainRates, vector model.Vector, metric string, vmi *v1.VirtualMachineInstance) error {
+func (d domainLevel) addRates(rates domainRates, vector model.Vector, metric string, vmi *v1.VirtualMachineInstance) error {
 	for _, sample := range vector {
 		labels := sample.Metric
 		drive := string(labels[driveLabel])
-		if !matchesVMI(labels, vmi) || drive == "" {
+		if !matchesVMI(labels, vmi) || drive == "" || (d.disk != "" && drive != d.disk) {
 			continue
 		}
 		if !validMetricSample(sample) {

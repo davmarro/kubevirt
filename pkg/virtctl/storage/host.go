@@ -105,13 +105,12 @@ func (h hostLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, dis
 
 	at := time.Now()
 	window := vmiMetricsWindow(vmi, at)
-	rates, err := h.query(cmd.Context(), vmi, at, window)
-	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+	rates, err := h.collect(cmd, vmi, at, window)
 	if err != nil {
-		if cmd.Context().Err() != nil {
-			return cmd.Context().Err()
-		}
-		cmd.PrintErrf("Warning: Host device metrics unavailable: %v\n", err)
+		return err
+	}
+	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+	if rates == nil {
 		fmt.Fprintln(w, "\nHost device performance: unavailable")
 	} else {
 		fmt.Fprintf(w, "\nHost device performance (whole device on %s):\nLookback %s, evaluated at %s\n", vmi.Status.NodeName, window, at.UTC().Format(time.RFC3339))
@@ -124,6 +123,20 @@ func (h hostLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, dis
 	}
 	report.print(w)
 	return w.Flush()
+}
+
+func (h hostLevel) collect(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, at time.Time, window time.Duration) (map[string]diskRates, error) {
+	if len(h.devices) == 0 {
+		return nil, nil
+	}
+	rates, err := h.query(cmd.Context(), vmi, at, window)
+	if err != nil {
+		if cmd.Context().Err() != nil {
+			return nil, cmd.Context().Err()
+		}
+		cmd.PrintErrf("Warning: Host device metrics unavailable: %v\n", err)
+	}
+	return rates, nil
 }
 
 func (h hostLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, at time.Time, window time.Duration) (map[string]diskRates, error) {

@@ -66,6 +66,8 @@ type fixture struct {
 	pages           []*v1.VirtualMachineList
 	rates           domainRates
 	monitorStatus   int
+	monitorQueries  int
+	noMonitoring    bool
 	monitorBody     string
 	filesystems     map[string]model.Vector
 	filesystemInfo  v1.VirtualMachineInstanceFileSystemList
@@ -235,8 +237,12 @@ func (f *fixture) run(args ...string) (string, string, error) {
 	cmd.SetErr(&warnings)
 	cmd.SilenceErrors = true
 	cmd.SilenceUsage = true
-	cmd.SetArgs(append(args, "--"+prometheusURLFlag+"="+server.URL))
+	if !f.noMonitoring {
+		args = append(args, "--"+prometheusURLFlag+"="+server.URL)
+	}
+	cmd.SetArgs(args)
 	err := cmd.Execute()
+	f.monitorQueries = queries
 	f.attachmentLists, f.eventLists = 0, 0
 	for _, action := range core.Actions() {
 		switch action.GetResource().Resource {
@@ -293,7 +299,7 @@ var _ = Describe("Storage inspection", func() {
 	DescribeTable("resolve disk resources without inventing associations", func(change func(*fixture), expected, warning string) {
 		f := newFixture()
 		change(f)
-		out, stderr, err := f.run("inspect", "demo")
+		out, stderr, err := f.run("inspect", "demo", "--details")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(normalizedReportLines(out)).To(ContainElements(
 			"DISK SOURCE PVC STORAGE CLASS PVC CAPACITY PV CSI DRIVER PVC STATUS PV STATUS CSI ATTACHMENT", expected,
@@ -361,7 +367,7 @@ var _ = Describe("Storage inspection", func() {
 		f := newFixture()
 		change(f)
 
-		out, _, err := f.run("inspect", "demo")
+		out, _, err := f.run("inspect", "demo", "--details")
 		Expect(err).NotTo(HaveOccurred())
 		_, section, found := strings.Cut(out, "\nHost storage:\n")
 		Expect(found).To(BeTrue())
@@ -396,7 +402,7 @@ var _ = Describe("Storage inspection", func() {
 		f := newFixture()
 		change(f)
 
-		out, _, err := f.run("inspect", "demo")
+		out, _, err := f.run("inspect", "demo", "--details")
 		Expect(err).NotTo(HaveOccurred())
 		_, section, found := strings.Cut(out, "\nStorage provider:\n")
 		Expect(found).To(Equal(len(expected) > 0))
@@ -424,7 +430,7 @@ var _ = Describe("Storage inspection", func() {
 	DescribeTable("show the source of VM and node context", func(change func(*fixture), expected []string, warning string) {
 		f := newFixture()
 		change(f)
-		out, stderr, err := f.run("inspect", "demo")
+		out, stderr, err := f.run("inspect", "demo", "--details")
 		Expect(err).NotTo(HaveOccurred())
 		for _, text := range expected {
 			Expect(out).To(ContainSubstring(text))
@@ -496,7 +502,7 @@ var _ = Describe("Storage inspection", func() {
 			v1.Volume{Name: "aaa", VolumeSource: v1.VolumeSource{EmptyDisk: &v1.EmptyDiskSource{}}},
 			v1.Volume{Name: "unused-volume", VolumeSource: v1.VolumeSource{EmptyDisk: &v1.EmptyDiskSource{}}},
 		)
-		out, _, err := f.run("inspect", "demo")
+		out, _, err := f.run("inspect", "demo", "--details")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).NotTo(ContainSubstring("future-disk"))
 		Expect(out).NotTo(ContainSubstring("unused-volume"))
@@ -526,7 +532,7 @@ var _ = Describe("Storage inspection", func() {
 		Entry("help", []string{"--help"}, ""),
 		Entry("inspect help", []string{"inspect", "--help"}, ""),
 		Entry("too many VM arguments", []string{"inspect", "a", "b"}, "accepts at most 1 arg(s)"),
-		Entry("unsupported flag", []string{"inspect", "--details"}, "unknown flag: --details"),
+		Entry("unsupported flag", []string{"inspect", "--extra-columns"}, "unknown flag: --extra-columns"),
 	)
 
 	DescribeTable("report client configuration errors", func(withContext bool, args []string, expected string) {

@@ -91,7 +91,7 @@ var _ = Describe("Host device metrics", func() {
 			change(f)
 		}
 
-		args := []string{"inspect", "demo"}
+		args := []string{"inspect", "demo", "--details"}
 		if device != "" {
 			args = append(args, "--host-device=data="+device)
 		}
@@ -194,7 +194,9 @@ var _ = Describe("Host device metrics", func() {
 		Expect(f.hostQueries).To(BeEmpty())
 	},
 		Entry("missing VM argument", []string{"inspect", "--host-device=data=vda"}, "requires a VM name"),
-		Entry("unknown disk alias", []string{"inspect", "demo", "--host-device=other=vda"}, "is not configured on the VM"),
-		Entry("empty device", []string{"inspect", "demo", "--host-device=data="}, "requires a device for disk"),
+		Entry("unknown disk alias", []string{"inspect", "demo", "--details", "--host-device=other=vda"}, "is not configured on the VM"),
+		Entry("mapping needs a disk or a full report", []string{"inspect", "demo", "--host-device=data=vda"}, "requires --disk or --details"),
+		Entry("mapping must match the selected disk", []string{"inspect", "demo", "--disk=data", "--host-device=other=vda"}, "must map the selected disk"),
+		Entry("empty device", []string{"inspect", "demo", "--details", "--host-device=data="}, "requires a device for disk"),
 	)
 })

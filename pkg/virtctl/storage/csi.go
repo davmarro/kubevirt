@@ -85,16 +85,12 @@ func (c csiLevel) readAttachments(cmd *cobra.Command, vmi *v1.VirtualMachineInst
 	}
 }
 
-func (c csiLevel) printVolumeWarnings(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disks []diskInfo) error {
+func (c csiLevel) printVolumeWarnings(cmd *cobra.Command, disks []diskInfo, activePods map[types.UID]string) error {
 	latest := map[types.UID]*corev1.Event{}
 	for _, disk := range disks {
 		if disk.pvcUID != "" {
 			latest[disk.pvcUID] = nil
 		}
-	}
-	var activePods map[types.UID]string
-	if vmi != nil && !vmi.IsFinal() {
-		activePods = vmi.Status.ActivePods
 	}
 	if len(latest) == 0 && len(activePods) == 0 {
 		return nil
