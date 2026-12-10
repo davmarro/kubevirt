@@ -237,6 +237,9 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	if err := csi.printVolumeWarnings(cmd, vmi, rows); err != nil {
 		return err
 	}
+	if s.prometheusURL != "" && vmiRunningOnNode(vmi) && len(rows) > 0 {
+		cmd.Println("\nRates and means use the lookback. IN-FLIGHT I/O is the latest sample.")
+	}
 	source := newPrometheusSource(s.prometheusURL, s.prometheusCA, s.client.Config)
 	host := hostLevel{source: source, devices: s.hostDevices}
 	if err := host.print(cmd, vmi, rows); err != nil {

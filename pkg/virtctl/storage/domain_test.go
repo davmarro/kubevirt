@@ -207,6 +207,7 @@ var _ = Describe("Domain performance from Prometheus", func() {
 		out, stderr, err := f.run("inspect", "demo")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(stderr).To(BeEmpty())
+		Expect(strings.Count(out, "Rates and means use the lookback. IN-FLIGHT I/O is the latest sample.")).To(Equal(1))
 		_, domain, found := strings.Cut(out, "\nDomain performance (Prometheus):\n")
 		Expect(found).To(BeTrue())
 		performance, queue, found := strings.Cut(domain, "\nEstimated average queue depth (I/O):\n")
@@ -215,13 +216,13 @@ var _ = Describe("Domain performance from Prometheus", func() {
 		Expect(lines[0]).To(HavePrefix("Lookback 5m0s, evaluated at "))
 		Expect(lines[1:]).To(Equal([]string{
 			"",
-			"DISK OPERATION IOPS MiB/s KiB/op LATENCY ms",
+			"DISK OPERATION IOPS MiB/s KiB/op MEAN LATENCY ms",
 			"data read " + read,
 			"write " + write,
 			"total " + total,
 			"",
 			"Flush",
-			"DISK OPS/s LATENCY ms",
+			"DISK OPS/s MEAN LATENCY ms",
 			"data " + flush,
 		}))
 		for _, line := range strings.Split(performance, "\n") {

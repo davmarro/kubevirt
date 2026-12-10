@@ -81,7 +81,7 @@ func (d domainLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, d
 	} else {
 		fmt.Fprintln(w, "\nDomain performance (Prometheus): unavailable")
 	}
-	fmt.Fprintln(w, "\nDISK\tOPERATION\tIOPS\tMiB/s\tKiB/op\tLATENCY ms")
+	fmt.Fprintln(w, "\nDISK\tOPERATION\tIOPS\tMiB/s\tKiB/op\t"+meanLatencyColumn)
 	flushRows := make([][]string, 0, len(disks))
 	for _, disk := range disks {
 		readWrite, flush := diskPerformance(disk.name, rates[disk.name])
@@ -91,7 +91,7 @@ func (d domainLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, d
 		flushRows = append(flushRows, flush)
 	}
 
-	fmt.Fprintln(w, "\nFlush\nDISK\tOPS/s\tLATENCY ms")
+	fmt.Fprintln(w, "\nFlush\nDISK\tOPS/s\t"+meanLatencyColumn)
 	for _, row := range flushRows {
 		fmt.Fprintln(w, strings.Join(row, "\t"))
 	}

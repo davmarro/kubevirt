@@ -252,9 +252,9 @@ func (r hostDeviceReport) print(w io.Writer) {
 		title, columns string
 		rows           [][]string
 	}{
-		{"Read/write", "DISK\tDEVICE\tOPERATION\tIOPS\tMiB/s\tKiB/op\tLATENCY ms", r.readWrite},
+		{"Read/write", "DISK\tDEVICE\tOPERATION\tIOPS\tMiB/s\tKiB/op\t" + meanLatencyColumn, r.readWrite},
 		{"Device activity", "DISK\tDEVICE\tIN-FLIGHT I/O\tAVG QUEUE DEPTH\tBUSY TIME %", r.activity},
-		{"Discard and flush", "DISK\tDEVICE\tOPERATION\tOPS/s\tLATENCY ms\tDISCARDED MiB", r.discardFlush},
+		{"Discard and flush", "DISK\tDEVICE\tOPERATION\tOPS/s\t" + meanLatencyColumn + "\tDISCARDED MiB", r.discardFlush},
 	} {
 		fmt.Fprintf(w, "\n%s\n%s\n", table.title, table.columns)
 		for _, row := range table.rows {

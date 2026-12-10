@@ -40,7 +40,7 @@ func hostTestSample(value float64) *model.Sample {
 func expectedHostTables(read, write, total, activity, discard, flush string) string {
 	return strings.Join([]string{
 		"Read/write",
-		"DISK DEVICE OPERATION IOPS MiB/s KiB/op LATENCY ms",
+		"DISK DEVICE OPERATION IOPS MiB/s KiB/op MEAN LATENCY ms",
 		"data vda read " + read,
 		"write " + write,
 		"total " + total,
@@ -50,7 +50,7 @@ func expectedHostTables(read, write, total, activity, discard, flush string) str
 		"data vda " + activity,
 		"",
 		"Discard and flush",
-		"DISK DEVICE OPERATION OPS/s LATENCY ms DISCARDED MiB",
+		"DISK DEVICE OPERATION OPS/s MEAN LATENCY ms DISCARDED MiB",
 		"data vda discard " + discard,
 		"flush " + flush,
 	}, "\n")
