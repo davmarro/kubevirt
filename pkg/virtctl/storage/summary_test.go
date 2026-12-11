@@ -43,15 +43,17 @@ var _ = Describe("Storage inspection summary", func() {
 		out, _, err := f.run(args...)
 		Expect(err).NotTo(HaveOccurred())
 		lines := normalizedReportLines(out)
-		slowestBuckets := 0
 		for _, line := range expected {
 			Expect(lines).To(ContainElement(line))
-			if strings.HasPrefix(line, "Slowest VM ") {
-				slowestBuckets++
-			}
 		}
-		Expect(strings.Count(out, "Slowest VM ")).To(Equal(slowestBuckets))
-		for _, detail := range []string{"Node OS:", "Host storage:", "CSI VOLUME HANDLE", "KiB/op", "CAPACITY GiB", "IN-FLIGHT I/O"} {
+		sections := strings.Split(strings.TrimSpace(out), "\n\n")
+		Expect(sections).To(Or(HaveLen(3), HaveLen(4)))
+		Expect(sections[1]).To(HavePrefix("DISK"))
+		Expect(sections[2]).To(HavePrefix("I/O performance"))
+		if len(sections) == 4 {
+			Expect(sections[3]).To(Or(HavePrefix("HOST DEVICE"), HavePrefix("VM OPERATION")))
+		}
+		for _, detail := range []string{"Node OS:", "Host storage:", "CSI VOLUME HANDLE", "KiB/op", "Guest filesystems", "Guest agent:", "IN-FLIGHT I/O"} {
 			Expect(out).NotTo(ContainSubstring(detail))
 		}
 		if mapped {
@@ -59,7 +61,7 @@ var _ = Describe("Storage inspection summary", func() {
 		} else {
 			Expect(f.hostQueries).To(BeEmpty())
 			Expect(out).NotTo(ContainSubstring("HOST " + meanLatencyColumn))
-			Expect(out).NotTo(ContainSubstring("Host device"))
+			Expect(out).NotTo(ContainSubstring("HOST DEVICE"))
 		}
 	},
 		Entry("compares read and flush latency and reports the slowest populated bucket", func(f *fixture) {
@@ -77,39 +79,51 @@ var _ = Describe("Storage inspection summary", func() {
 				latencyBucketSample("data", flushOperation, "0.5", 10),
 				latencyBucketSample("data", flushOperation, "+Inf", 10),
 			}
-			f.vmi.Status.Conditions = []v1.VirtualMachineInstanceCondition{{Type: v1.VirtualMachineInstanceAgentConnected, Status: corev1.ConditionTrue}}
 		}, true, []string{
 			"DISK SOURCE PVC PVC STATUS PV STATUS CSI ATTACHMENT",
 			"data PVC claim-a Bound Bound unavailable",
 			"OPERATION VM OPS/s VM MiB/s VM MEAN LATENCY ms HOST MEAN LATENCY ms",
 			"read 4.00 2.00 5.00 2.00",
 			"flush 1.00 - 50.00 20.00",
-			"Host device vda (whole device), average queue depth: 0.25",
-			"Slowest VM flush bucket: (100, 500] ms (2.00/10.00 estimated completions)",
-			"Guest agent: connected",
-			"MOUNT POINT USED % VM DISK",
-			"/data 25.00 data",
+			"HOST DEVICE HOST AVG QUEUE DEPTH VM OPERATION SLOWEST VM BUCKET ms EST. COMPLETIONS",
+			"vda (whole device) 0.25 flush (100, 500] 2.00/10.00",
 		}),
 		Entry("omits unrequested host metrics and reports an unavailable histogram", func(f *fixture) {
 			f.rates["data"] = diskRates{IOPSWrite: 2, WriteTrafficBytes: bytesPerMiB, WriteTimesSeconds: .008}
 		}, false, []string{
 			"write 2.00 1.00 4.00",
-			"VM latency distribution: unavailable",
+			"VM OPERATION SLOWEST VM BUCKET ms EST. COMPLETIONS",
+			"- unavailable -",
 		}),
 		Entry("reports unavailable metrics for the requested host device", func(f *fixture) {
 			f.rates["data"] = diskRates{IOPSRead: 4, ReadTrafficBytes: bytesPerMiB, ReadTimesSeconds: .02}
-		}, true, []string{"read 4.00 1.00 5.00 unavailable", "Host device vda: metrics unavailable."}),
+		}, true, []string{"read 4.00 1.00 5.00 unavailable", "vda (whole device) unavailable - unavailable -"}),
 		Entry("shows activity on a shared device even when the VM disk is idle", func(f *fixture) {
 			f.hostVectors = map[string]model.Vector{hostReads: {hostTestSample(4)}, hostReadTime: {hostTestSample(.008)}}
-		}, true, []string{"read 0.00 0.00 - 2.00"}),
-		Entry("reports an idle disk with available counters", func(_ *fixture) {}, false,
-			[]string{"Disk data I/O: no completed operations in available metrics"}),
+		}, true, []string{"read 0.00 0.00 - 2.00", "HOST DEVICE HOST AVG QUEUE DEPTH", "vda (whole device) unavailable"}),
+		Entry("shows zero rates for an idle disk with available counters", func(_ *fixture) {}, false, []string{
+			"OPERATION VM OPS/s VM MiB/s VM MEAN LATENCY ms",
+			"read 0.00 0.00 -",
+			"write 0.00 0.00 -",
+			"flush 0.00 - -",
+		}),
+		Entry("distinguishes zero rates from missing metrics on an idle mapped disk", func(f *fixture) {
+			f.rates["data"] = diskRates{IOPSRead: 0, ReadTrafficBytes: 0, ReadTimesSeconds: 0}
+			f.hostVectors = map[string]model.Vector{
+				hostReads: {hostTestSample(0)}, hostReadTime: {hostTestSample(0)},
+				hostFlushes: {hostTestSample(0)}, hostFlushTime: {hostTestSample(0)},
+				hostWeightedIOTime: {hostTestSample(0)},
+			}
+		}, true, []string{
+			"read 0.00 0.00 - -",
+			"flush unavailable - unavailable -",
+			"vda (whole device) 0.00",
+		}),
 		Entry("reports absent counters as unavailable", func(f *fixture) { f.rates = nil }, false,
 			[]string{"Disk data I/O: unavailable"}),
 		Entry("keeps disk state visible without a monitoring endpoint", func(f *fixture) { f.noMonitoring = true }, false, []string{
 			"data PVC claim-a Bound Bound unavailable",
 			"I/O performance: unavailable (set --prometheus-url).",
-			"Guest filesystems: unavailable (set --prometheus-url).",
 		}),
 	)
 
@@ -133,6 +147,7 @@ var _ = Describe("Storage inspection summary", func() {
 			latencyBucketSample("rootdisk", readOperation, "+Inf", 100),
 		}
 		f.vmi.Status.ActivePods = map[types.UID]string{"pod-uid": "virt-launcher-demo"}
+		f.vmi.Status.Conditions = []v1.VirtualMachineInstanceCondition{{Type: v1.VirtualMachineInstanceAgentConnected, Status: corev1.ConditionTrue}}
 		f.coreExtras = append(f.coreExtras,
 			&corev1.Event{
 				ObjectMeta: metav1.ObjectMeta{Name: "claim-warning", Namespace: testNamespace},
@@ -163,12 +178,14 @@ var _ = Describe("Storage inspection summary", func() {
 		Entry("VM overview shows both disks and the volume warnings", nil, false,
 			[]string{"data PVC claim-a Bound Bound unavailable", "rootdisk containerDisk", "ProvisioningFailed", failedMountReason, "LAST SEEN"},
 			[]string{"I/O performance", "Domain performance", "Guest filesystems"}),
-		Entry("selected disk has only its rates, filesystem and claim warning", []string{"--disk=data"}, true,
-			[]string{"read 4.00 unavailable unavailable", "/data 25.00 data", "ProvisioningFailed", "Slowest VM read bucket: <= 10"},
-			[]string{"rootdisk", "/ 50.00", failedMountReason, "HOST MEAN LATENCY"}),
+		Entry("selected disk has only its rates, slowest bucket and claim warning", []string{"--disk=data"}, true,
+			[]string{"read 4.00 unavailable unavailable",
+				"VM OPERATION SLOWEST VM BUCKET ms EST. COMPLETIONS\nread <= 10 100.00/100.00",
+				"Volume warning for PVC claim-a: ProvisioningFailed (last seen not reported): \"PVC problem\""},
+			[]string{"rootdisk", "Guest filesystems", "PVC REASON LAST SEEN MESSAGE", failedMountReason, "HOST MEAN LATENCY"}),
 		Entry("details expand only the selected disk", []string{"--disk=data", "--details"}, true,
-			[]string{"CSI VOLUME HANDLE", "opaque-volume-id", "Domain performance", "vdb /data ext4 2.00 0.50 25.00 data", "ProvisioningFailed"},
-			[]string{"rootdisk", "vda / ext4", failedMountReason}),
+			[]string{"CSI VOLUME HANDLE", "opaque-volume-id", "Domain performance", "Guest agent: connected", "vdb /data ext4 2.00 0.50 25.00 data", "PVC REASON LAST SEEN MESSAGE", "ProvisioningFailed"},
+			[]string{"rootdisk", "vda / ext4", "SLOWEST VM BUCKET", failedMountReason}),
 		Entry("details on the VM still show the complete report", []string{"--details"}, true,
 			[]string{"rootdisk containerDisk", "Domain performance", "vda / ext4 2.00 1.00 50.00 rootdisk", "ProvisioningFailed", failedMountReason},
 			nil),
@@ -196,19 +213,19 @@ var _ = Describe("Storage inspection summary", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "storage-warning", Namespace: testNamespace},
 			Type:       corev1.EventTypeWarning, InvolvedObject: object, Reason: reason, Message: "storage fault",
 		})
-		option, performance := "--details", "Domain performance: unavailable"
+		option, performance, lastSeen := "--details", "Domain performance: unavailable", "LAST SEEN"
 		if usePVCWarning {
-			option, performance = "--disk=data", "I/O performance: unavailable"
+			option, performance, lastSeen = "--disk=data", "I/O performance: unavailable", "last seen not reported"
 		}
 		out, _, err := f.run("inspect", "demo", option)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(out).To(ContainSubstring(reason))
-		Expect(out).To(ContainSubstring("LAST SEEN"))
+		Expect(out).To(ContainSubstring(lastSeen))
 		Expect(out).To(ContainSubstring("storage fault"))
 		Expect(strings.Index(out, heading)).To(BeNumerically(">=", 0))
 		Expect(strings.Index(out, heading)).To(BeNumerically("<", strings.Index(out, performance)))
 	},
-		Entry("PVC provisioning", true, "Volume warnings:", "ProvisioningFailed"),
+		Entry("PVC provisioning", true, "Volume warning for PVC claim-a", "ProvisioningFailed"),
 		Entry("virt-launcher mount", false, "virt-launcher volume warning:", failedMountReason),
 	)
 })

@@ -286,7 +286,7 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	if s.disk == "" && vmi != nil && !vmi.IsFinal() {
 		activePods = vmi.Status.ActivePods
 	}
-	if err := csi.printVolumeWarnings(cmd, rows, activePods); err != nil {
+	if err := csi.printVolumeWarnings(cmd, rows, activePods, s.disk != "" && !s.details); err != nil {
 		return err
 	}
 	if s.disk == "" && !s.details {
@@ -298,20 +298,19 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	}
 	host := hostLevel{source: source, devices: s.hostDevices}
 	domain := domainLevel{source: source, disk: s.disk}
-	if s.details {
-		if s.prometheusURL != "" && vmiRunningOnNode(vmi) && len(rows) > 0 {
-			cmd.Println("\nRates and means use the lookback. IN-FLIGHT I/O is the latest sample.")
-		}
-		if err := host.print(cmd, vmi, rows); err != nil {
-			return err
-		}
-		if err := domain.print(cmd, vmi, rows); err != nil {
-			return err
-		}
-	} else if err := printPerformanceSummary(cmd, vmi, rows[0], domain, host); err != nil {
+	if !s.details {
+		return printPerformanceSummary(cmd, vmi, rows[0], domain, host)
+	}
+	if s.prometheusURL != "" && vmiRunningOnNode(vmi) && len(rows) > 0 {
+		cmd.Println("\nRates and means use the lookback. IN-FLIGHT I/O is the latest sample.")
+	}
+	if err := host.print(cmd, vmi, rows); err != nil {
 		return err
 	}
-	return guestLevel{source: source, client: s.client}.print(cmd, vmi, s.disk, s.details)
+	if err := domain.print(cmd, vmi, rows); err != nil {
+		return err
+	}
+	return guestLevel{source: source, client: s.client}.print(cmd, vmi, s.disk)
 }
 
 func (s *storageCommand) inspectDisk(cmd *cobra.Command, volume v1.Volume, currentClaim string) diskInfo {

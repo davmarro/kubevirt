@@ -382,7 +382,7 @@ var _ = Describe("Guest filesystem metrics", func() {
 		cmd.SetOut(&bytes.Buffer{})
 		cmd.SetErr(&bytes.Buffer{})
 		level := guestLevel{source: testPrometheusSource(server.URL)}
-		err := level.print(cmd, newFixture().vmi, "", true)
+		err := level.print(cmd, newFixture().vmi, "")
 		Expect(err).To(MatchError(context.Canceled))
 	}, Entry("before query", true), Entry("during query", false))
 })

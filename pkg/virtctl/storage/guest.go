@@ -53,16 +53,12 @@ type guestFilesystem struct {
 	capacityBytes, usedBytes *float64
 }
 
-func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disk string, details bool) error {
+func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disk string) error {
 	if !vmiRunningOnNode(vmi) {
 		cmd.Println("\nGuest filesystems: unavailable (VMI is not running on a node).")
 		return nil
 	}
 	agentStatus := guestAgentStatus(vmi)
-	if g.source == nil {
-		cmd.Printf("\nGuest filesystems: unavailable (set --%s).\nGuest agent: %s\n", prometheusURLFlag, agentStatus)
-		return nil
-	}
 	at := time.Now()
 	filesystems, err := g.query(cmd.Context(), vmi, at)
 	if err != nil {
@@ -98,11 +94,7 @@ func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, di
 			continue
 		}
 		if !printed {
-			if details {
-				fmt.Fprintln(w, "DEVICE\tMOUNT POINT\tFSTYPE\tCAPACITY GiB\tUSED GiB\tUSED %\tVM DISK")
-			} else {
-				fmt.Fprintln(w, "MOUNT POINT\tUSED %\tVM DISK")
-			}
+			fmt.Fprintln(w, "DEVICE\tMOUNT POINT\tFSTYPE\tCAPACITY GiB\tUSED GiB\tUSED %\tVM DISK")
 			printed = true
 		}
 		diskNames := strings.Join(names, ",")
@@ -113,12 +105,8 @@ func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, di
 		if fs.capacityBytes != nil && *fs.capacityBytes > 0 && fs.usedBytes != nil {
 			usedPercent = formatRate(*fs.usedBytes / *fs.capacityBytes * 100, true)
 		}
-		if details {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", fs.device, fs.mount, present(fs.fsType, Unavailable),
-				formatGuestGiB(fs.capacityBytes), formatGuestGiB(fs.usedBytes), usedPercent, diskNames)
-		} else {
-			fmt.Fprintf(w, "%s\t%s\t%s\n", fs.mount, usedPercent, diskNames)
-		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", fs.device, fs.mount, present(fs.fsType, Unavailable),
+			formatGuestGiB(fs.capacityBytes), formatGuestGiB(fs.usedBytes), usedPercent, diskNames)
 	}
 	if !printed {
 		fmt.Fprintf(w, "No guest filesystems mapped to disk %s.\n", disk)

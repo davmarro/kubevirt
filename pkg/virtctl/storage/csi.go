@@ -39,6 +39,7 @@ const (
 	podKind                   = "Pod"
 	failedAttachVolumeReason  = "FailedAttachVolume"
 	failedMountReason         = "FailedMount"
+	volumeWarningRow          = "%s\t%s\t%s\t%q\n"
 )
 
 type csiLevel struct {
@@ -85,7 +86,7 @@ func (c csiLevel) readAttachments(cmd *cobra.Command, vmi *v1.VirtualMachineInst
 	}
 }
 
-func (c csiLevel) printVolumeWarnings(cmd *cobra.Command, disks []diskInfo, activePods map[types.UID]string) error {
+func (c csiLevel) printVolumeWarnings(cmd *cobra.Command, disks []diskInfo, activePods map[types.UID]string, compact bool) error {
 	latest := map[types.UID]*corev1.Event{}
 	for _, disk := range disks {
 		if disk.pvcUID != "" {
@@ -127,31 +128,35 @@ func (c csiLevel) printVolumeWarnings(cmd *cobra.Command, disks []diskInfo, acti
 
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 	printedHeader := false
+	warningFormat := volumeWarningRow
+	if compact {
+		warningFormat = "Volume warning for PVC %s: %s (last seen %s): %q\n"
+	}
 	for _, disk := range disks {
 		event := latest[disk.pvcUID]
 		if event == nil {
 			continue
 		}
-		if !printedHeader {
+		if !compact && !printedHeader {
 			fmt.Fprintln(w, "\nVolume warnings:\nPVC\tREASON\tLAST SEEN\tMESSAGE")
 			printedHeader = true
 		}
-		printVolumeWarning(w, disk.pvc, event)
+		printVolumeWarning(w, warningFormat, disk.pvc, event)
 		delete(latest, disk.pvcUID)
 	}
 	if latestPodWarning != nil {
 		fmt.Fprintln(w, "\nvirt-launcher volume warning:\nPOD\tREASON\tLAST SEEN\tMESSAGE")
-		printVolumeWarning(w, latestPodWarning.InvolvedObject.Name, latestPodWarning)
+		printVolumeWarning(w, volumeWarningRow, latestPodWarning.InvolvedObject.Name, latestPodWarning)
 	}
 	return w.Flush()
 }
 
-func printVolumeWarning(w *tabwriter.Writer, name string, event *corev1.Event) {
+func printVolumeWarning(w *tabwriter.Writer, format, name string, event *corev1.Event) {
 	lastSeen := NotReported
 	if at := eventLastSeen(event); !at.IsZero() {
 		lastSeen = at.UTC().Format(time.RFC3339)
 	}
-	fmt.Fprintf(w, "%s\t%s\t%s\t%q\n", name, event.Reason, lastSeen, event.Message)
+	fmt.Fprintf(w, format, name, event.Reason, lastSeen, event.Message)
 }
 
 func eventLastSeen(event *corev1.Event) time.Time {

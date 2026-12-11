@@ -67,28 +67,20 @@ func printPerformanceSummary(cmd *cobra.Command, vmi *v1.VirtualMachineInstance,
 
 func printDiskSummary(w *tabwriter.Writer, disk, device string, domain domainPerformance, host diskRates) {
 	vm := domain.rates[disk]
-	var printed, hasOperations, vmActive bool
+	var rows, idleRows []string
+	var vmActive bool
 	var slowestOperation string
 	var slowestIntervals []latencyInterval
 	for _, op := range summaryOperations {
 		vmOps, hasVMOps := vm[op.vmOps]
 		hostOps, hasHostOps := host[op.hostOps]
-		hasOperations = hasOperations || hasVMOps || hasHostOps
 
 		intervals := domain.distributions[latencyDiskOperation{disk: disk, operation: op.name}]
 		vmOperationActive := vmOps > 0 || vm[op.vmBytes] > 0 || len(intervals) > 0
 		vmActive = vmActive || vmOperationActive
-		if !vmOperationActive && hostOps == 0 {
+		operationActive := vmOperationActive || hostOps > 0
+		if !operationActive && !hasVMOps && !hasHostOps {
 			continue
-		}
-		if !printed {
-			fmt.Fprintf(w, "\nDisk %s\n", disk)
-			columns := "OPERATION\tVM OPS/s\tVM MiB/s\tVM " + meanLatencyColumn
-			if device != "" {
-				columns += "\tHOST " + meanLatencyColumn
-			}
-			fmt.Fprintln(w, columns)
-			printed = true
 		}
 		throughput := "-"
 		if op.vmBytes != "" {
@@ -99,34 +91,51 @@ func printDiskSummary(w *tabwriter.Writer, disk, device string, domain domainPer
 		if device != "" {
 			row = append(row, formatMeanLatency(host, op.hostOps, op.hostTime))
 		}
-		fmt.Fprintln(w, strings.Join(row, "\t"))
+		formatted := strings.Join(row, "\t")
+		if !operationActive {
+			idleRows = append(idleRows, formatted)
+			continue
+		}
+		rows = append(rows, formatted)
 		if len(intervals) > 0 && (len(slowestIntervals) == 0 || intervals[len(intervals)-1].upperBound > slowestIntervals[len(slowestIntervals)-1].upperBound) {
 			slowestOperation, slowestIntervals = op.name, intervals
 		}
 	}
-	if !printed {
-		status := Unavailable
-		if hasOperations {
-			status = "no completed operations in available metrics"
-		}
-		fmt.Fprintf(w, "\nDisk %s I/O: %s\n", disk, status)
+	if len(rows) == 0 {
+		rows = idleRows
 	}
-	switch {
-	case device != "" && len(host) == 0:
-		fmt.Fprintf(w, "Host device %s: metrics unavailable.\n", device)
-	case device != "":
+	if len(rows) == 0 {
+		fmt.Fprintf(w, "Disk %s I/O: %s\n", disk, Unavailable)
+	} else {
+		columns := "OPERATION\tVM OPS/s\tVM MiB/s\tVM " + meanLatencyColumn
+		if device != "" {
+			columns += "\tHOST " + meanLatencyColumn
+		}
+		fmt.Fprintln(w, columns)
+		fmt.Fprintln(w, strings.Join(rows, "\n"))
+	}
+	var columns, values []string
+	if device != "" {
 		depth, available := host[hostWeightedIOTime]
-		fmt.Fprintf(w, "Host device %s (whole device), average queue depth: %s\n", device, formatRate(depth, available))
+		columns = append(columns, "HOST DEVICE", "HOST AVG QUEUE DEPTH")
+		values = append(values, device+" (whole device)", formatRate(depth, available))
 	}
-	if len(slowestIntervals) > 0 {
-		var total float64
-		for _, interval := range slowestIntervals {
-			total += interval.completions
+	if vmActive {
+		columns = append(columns, "VM OPERATION", "SLOWEST VM BUCKET ms", "EST. COMPLETIONS")
+		bucket, completions := Unavailable, "-"
+		if len(slowestIntervals) > 0 {
+			var total float64
+			for _, interval := range slowestIntervals {
+				total += interval.completions
+			}
+			tail := slowestIntervals[len(slowestIntervals)-1]
+			bucket = tail.label
+			completions = fmt.Sprintf("%.2f/%.2f", tail.completions, total)
 		}
-		tail := slowestIntervals[len(slowestIntervals)-1]
-		fmt.Fprintf(w, "Slowest VM %s bucket: %s ms (%.2f/%.2f estimated completions)\n", slowestOperation, tail.label, tail.completions, total)
-	} else if vmActive {
-		fmt.Fprintln(w, "VM latency distribution: unavailable")
+		values = append(values, present(slowestOperation, "-"), bucket, completions)
+	}
+	if len(columns) > 0 {
+		fmt.Fprintf(w, "\n%s\n%s\n", strings.Join(columns, "\t"), strings.Join(values, "\t"))
 	}
 }
 
