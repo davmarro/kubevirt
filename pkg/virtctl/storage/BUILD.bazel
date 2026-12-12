@@ -13,6 +13,9 @@ go_library(
         "prometheus.go",
         "provider.go",
         "summary.go",
+        "tui.go",
+        "tui_terminal_other.go",
+        "tui_terminal_unix.go",
     ],
     importpath = "kubevirt.io/kubevirt/pkg/virtctl/storage",
     visibility = ["//visibility:public"],
@@ -21,10 +24,12 @@ go_library(
         "//pkg/virtctl/templates:go_default_library",
         "//staging/src/kubevirt.io/api/core/v1:go_default_library",
         "//staging/src/kubevirt.io/client-go/kubecli:go_default_library",
+        "//vendor/github.com/mattn/go-runewidth:go_default_library",
         "//vendor/github.com/prometheus/client_golang/api:go_default_library",
         "//vendor/github.com/prometheus/client_golang/api/prometheus/v1:go_default_library",
         "//vendor/github.com/prometheus/common/model:go_default_library",
         "//vendor/github.com/spf13/cobra:go_default_library",
+        "//vendor/golang.org/x/term:go_default_library",
         "//vendor/k8s.io/api/core/v1:go_default_library",
         "//vendor/k8s.io/apimachinery/pkg/api/errors:go_default_library",
         "//vendor/k8s.io/apimachinery/pkg/apis/meta/v1:go_default_library",
@@ -32,7 +37,15 @@ go_library(
         "//vendor/k8s.io/client-go/kubernetes/typed/core/v1:go_default_library",
         "//vendor/k8s.io/client-go/kubernetes/typed/storage/v1:go_default_library",
         "//vendor/k8s.io/client-go/rest:go_default_library",
-    ],
+    ] + select({
+        "@io_bazel_rules_go//go/platform:darwin": [
+            "//vendor/golang.org/x/sys/unix:go_default_library",
+        ],
+        "@io_bazel_rules_go//go/platform:linux": [
+            "//vendor/golang.org/x/sys/unix:go_default_library",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 go_test(
@@ -46,6 +59,7 @@ go_test(
         "prometheus_test.go",
         "storage_suite_test.go",
         "summary_test.go",
+        "tui_test.go",
     ],
     embed = [":go_default_library"],
     race = "on",

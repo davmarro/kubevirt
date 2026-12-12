@@ -48,24 +48,40 @@ func printPerformanceSummary(cmd *cobra.Command, vmi *v1.VirtualMachineInstance,
 		return nil
 	}
 
-	at := time.Now()
-	window := vmiMetricsWindow(vmi, at)
-	domainReport, err := domain.collect(cmd, vmi, []diskInfo{disk}, at, window)
-	if err != nil {
-		return err
-	}
-	hostRates, err := host.collect(cmd, vmi, at, window)
+	metrics, err := readDiskMetrics(cmd, vmi, disk, domain, host)
 	if err != nil {
 		return err
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-	fmt.Fprintf(w, "\nI/O performance (lookback %s, evaluated at %s)\n", window, at.UTC().Format(time.RFC3339))
+	fmt.Fprintf(w, "\nI/O performance (lookback %s, evaluated at %s)\n", metrics.window, metrics.at.UTC().Format(time.RFC3339))
 	device := host.devices[disk.name]
-	printDiskSummary(w, disk.name, device, domainReport, hostRates[device])
+	printDiskSummary(w, disk.name, device, metrics.domain, metrics.host[device], false)
 	return w.Flush()
 }
 
-func printDiskSummary(w *tabwriter.Writer, disk, device string, domain domainPerformance, host diskRates) {
+type diskMetrics struct {
+	at     time.Time
+	window time.Duration
+	domain domainPerformance
+	host   map[string]diskRates
+}
+
+func readDiskMetrics(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disk diskInfo, domain domainLevel, host hostLevel) (diskMetrics, error) {
+	metrics := diskMetrics{at: time.Now()}
+	if !vmiRunningOnNode(vmi) || domain.source == nil {
+		return metrics, nil
+	}
+	metrics.window = vmiMetricsWindow(vmi, metrics.at)
+	var err error
+	metrics.domain, err = domain.collect(cmd, vmi, []diskInfo{disk}, metrics.at, metrics.window)
+	if err != nil {
+		return metrics, err
+	}
+	metrics.host, err = host.collect(cmd, vmi, metrics.at, metrics.window)
+	return metrics, err
+}
+
+func printDiskSummary(w *tabwriter.Writer, disk, device string, domain domainPerformance, host diskRates, screen bool) {
 	vm := domain.rates[disk]
 	var rows, idleRows []string
 	var vmActive bool
@@ -83,12 +99,18 @@ func printDiskSummary(w *tabwriter.Writer, disk, device string, domain domainPer
 			continue
 		}
 		throughput := "-"
+		if screen && op.vmBytes == "" {
+			throughput = "N/A"
+		}
 		if op.vmBytes != "" {
 			bytes, hasBytes := vm[op.vmBytes]
 			throughput = formatRate(bytes/bytesPerMiB, hasBytes)
 		}
 		row := []string{op.name, formatRate(vmOps, hasVMOps), throughput, formatMeanLatency(vm, op.vmOps, op.vmTime)}
 		if device != "" {
+			if screen {
+				row = append(row, "│")
+			}
 			row = append(row, formatMeanLatency(host, op.hostOps, op.hostTime))
 		}
 		formatted := strings.Join(row, "\t")
@@ -108,7 +130,15 @@ func printDiskSummary(w *tabwriter.Writer, disk, device string, domain domainPer
 		fmt.Fprintf(w, "Disk %s I/O: %s\n", disk, Unavailable)
 	} else {
 		columns := "OPERATION\tVM OPS/s\tVM MiB/s\tVM " + meanLatencyColumn
-		if device != "" {
+		if screen {
+			columns = "OPERATION\tOPS/s\tMiB/s\tMEAN ms"
+			group := "\tVM disk " + disk + "\t\t"
+			if device != "" {
+				group += "\t│\tHost device " + device + " (whole device)"
+				columns += "\t│\tMEAN ms"
+			}
+			fmt.Fprintln(w, group)
+		} else if device != "" {
 			columns += "\tHOST " + meanLatencyColumn
 		}
 		fmt.Fprintln(w, columns)
@@ -135,7 +165,12 @@ func printDiskSummary(w *tabwriter.Writer, disk, device string, domain domainPer
 		values = append(values, present(slowestOperation, "-"), bucket, completions)
 	}
 	if len(columns) > 0 {
-		fmt.Fprintf(w, "\n%s\n%s\n", strings.Join(columns, "\t"), strings.Join(values, "\t"))
+		fmt.Fprintln(w)
+		if screen {
+			fmt.Fprintln(w, signalsSection)
+		}
+		fmt.Fprintln(w, strings.Join(columns, "\t"))
+		fmt.Fprintln(w, strings.Join(values, "\t"))
 	}
 }
 

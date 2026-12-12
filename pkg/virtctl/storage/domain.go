@@ -21,6 +21,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -69,8 +70,12 @@ func (d domainLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, d
 	if err != nil {
 		return err
 	}
+	return writeDomainPerformance(cmd.OutOrStdout(), disks, performance, at, window)
+}
+
+func writeDomainPerformance(out io.Writer, disks []diskInfo, performance domainPerformance, at time.Time, window time.Duration) error {
 	rates := performance.rates
-	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	if rates != nil {
 		fmt.Fprintf(w, "\nDomain performance (Prometheus):\nLookback %s, evaluated at %s\n", window, at.UTC().Format(time.RFC3339))
 	} else {

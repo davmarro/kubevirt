@@ -109,7 +109,11 @@ func (h hostLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, dis
 	if err != nil {
 		return err
 	}
-	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+	return h.writePerformance(cmd.OutOrStdout(), vmi, disks, rates, at, window)
+}
+
+func (h hostLevel) writePerformance(out io.Writer, vmi *v1.VirtualMachineInstance, disks []diskInfo, rates map[string]diskRates, at time.Time, window time.Duration) error {
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	if rates == nil {
 		fmt.Fprintln(w, "\nHost device performance: unavailable")
 	} else {

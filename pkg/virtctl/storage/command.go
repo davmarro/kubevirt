@@ -19,6 +19,7 @@
 package storage
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -110,6 +111,9 @@ func newStorageCommand() *storageCommand {
 }
 
 func (s *storageCommand) run(cmd *cobra.Command, args []string) error {
+	input, output, interactive := storageTerminal(cmd)
+	// An explicit whole-VM details request still opens the complete VM report.
+	interactive = interactive && !(s.details && s.disk == "" && len(args) > 0)
 	if cmd.Flags().Changed(diskFlag) {
 		if len(args) == 0 {
 			return fmt.Errorf("--%s requires a VM name", diskFlag)
@@ -122,7 +126,7 @@ func (s *storageCommand) run(cmd *cobra.Command, args []string) error {
 		if len(args) == 0 {
 			return fmt.Errorf("--%s requires a VM name", hostDeviceFlag)
 		}
-		if s.disk == "" && !s.details {
+		if s.disk == "" && !s.details && !interactive {
 			return fmt.Errorf("--%s requires --%s or --%s", hostDeviceFlag, diskFlag, detailsFlag)
 		}
 		for name := range s.hostDevices {
@@ -136,20 +140,41 @@ func (s *storageCommand) run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("cannot obtain KubeVirt client: %v", err)
 	}
+	if interactive {
+		location := storageLocation{disk: s.disk}
+		if len(args) > 0 {
+			location.vm = args[0]
+		}
+		return s.runStorageTUI(cmd.Context(), location, input, output)
+	}
 	if len(args) == 0 {
 		return s.listVMs(cmd)
 	}
-	virtualMachineName := args[0]
-	return s.inspectVM(cmd, virtualMachineName)
+	return s.inspectVM(cmd, args[0])
 }
 
 func (s *storageCommand) listVMs(cmd *cobra.Command) error {
+	items, err := s.readVMs(cmd.Context())
+	if err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		cmd.Printf("No virtual machines found in namespace %s.\n", s.namespace)
+		return nil
+	}
+	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+	fmt.Fprintf(w, "Namespace: %s\n\n", s.namespace)
+	printVMRows(w, items)
+	return w.Flush()
+}
+
+func (s *storageCommand) readVMs(ctx context.Context) ([]v1.VirtualMachine, error) {
 	options := metav1.ListOptions{}
 	var items []v1.VirtualMachine
 	for {
-		vms, err := s.client.GeneratedKubeVirtClient().KubevirtV1().VirtualMachines(s.namespace).List(cmd.Context(), options)
+		vms, err := s.client.GeneratedKubeVirtClient().KubevirtV1().VirtualMachines(s.namespace).List(ctx, options)
 		if err != nil {
-			return fmt.Errorf("cannot list VMs in namespace %s: %w", s.namespace, err)
+			return nil, fmt.Errorf("cannot list VMs in namespace %s: %w", s.namespace, err)
 		}
 		items = append(items, vms.Items...)
 		if vms.Continue == "" {
@@ -158,35 +183,48 @@ func (s *storageCommand) listVMs(cmd *cobra.Command) error {
 		options.Continue = vms.Continue
 	}
 
-	if len(items) == 0 {
-		cmd.Printf("No virtual machines found in namespace %s.\n", s.namespace)
-		return nil
-	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
-	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-	fmt.Fprintf(w, "Namespace: %s\n\nNAME\tSTATUS\n", s.namespace)
+	return items, nil
+}
+
+func printVMRows(w *tabwriter.Writer, items []v1.VirtualMachine) {
+	fmt.Fprintln(w, "NAME\tSTATUS")
 	for _, vm := range items {
 		fmt.Fprintf(w, "%s\t%s\n", vm.Name, present(string(vm.Status.PrintableStatus), Unknown))
 	}
-	return w.Flush()
+}
+
+type vmStorageReport struct {
+	name, configuration, phase, node string
+	vmi                              *v1.VirtualMachineInstance
+	disks                            []diskInfo
+	csi                              csiLevel
 }
 
 func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
+	report, err := s.readVMStorage(cmd, name)
+	if err != nil {
+		return err
+	}
+	return s.printVMStorage(cmd, report, nil)
+}
+
+func (s *storageCommand) readVMStorage(cmd *cobra.Command, name string) (vmStorageReport, error) {
 	ctx := cmd.Context()
 	api := s.client.GeneratedKubeVirtClient().KubevirtV1()
 	vm, err := api.VirtualMachines(s.namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("cannot read VM %s/%s: %w", s.namespace, name, err)
+		return vmStorageReport{}, fmt.Errorf("cannot read VM %s/%s: %w", s.namespace, name, err)
 	}
 	vmi, err := api.VirtualMachineInstances(s.namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("cannot read VMI %s/%s: %w", s.namespace, name, err)
+		return vmStorageReport{}, fmt.Errorf("cannot read VMI %s/%s: %w", s.namespace, name, err)
 	}
 	if apierrors.IsNotFound(err) {
 		vmi = nil
 	}
 	if vmi != nil && !metav1.IsControlledBy(vmi, vm) {
-		return fmt.Errorf("VMI %s/%s is not controlled by the selected VM", s.namespace, name)
+		return vmStorageReport{}, fmt.Errorf("VMI %s/%s is not controlled by the selected VM", s.namespace, name)
 	}
 
 	var spec *v1.VirtualMachineInstanceSpec
@@ -205,18 +243,7 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 		}
 	}
 	if spec == nil {
-		return fmt.Errorf("VM %s/%s has no instance template or current VMI specification", s.namespace, name)
-	}
-
-	osImage, kernel := NotAvailable, NotAvailable
-	if s.details && vmi != nil && !vmi.IsFinal() && vmi.Status.NodeName != "" {
-		node, err := s.client.CoreV1().Nodes().Get(ctx, vmi.Status.NodeName, metav1.GetOptions{})
-		if err != nil {
-			cmd.PrintErrf("Warning: cannot read node %s: %v\n", vmi.Status.NodeName, err)
-		} else {
-			osImage = present(node.Status.NodeInfo.OSImage, NotReported)
-			kernel = present(node.Status.NodeInfo.KernelVersion, NotReported)
-		}
+		return vmStorageReport{}, fmt.Errorf("VM %s/%s has no instance template or current VMI specification", s.namespace, name)
 	}
 
 	volumes := make(map[string]v1.Volume, len(spec.Volumes))
@@ -244,17 +271,37 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 		rows = append(rows, s.inspectDisk(cmd, volume, claims[disk.Name]))
 	}
 	if len(rows) == 0 && s.disk != "" {
-		return fmt.Errorf("disk %q is not configured on VM %s/%s", s.disk, s.namespace, name)
+		return vmStorageReport{}, fmt.Errorf("disk %q is not configured on VM %s/%s", s.disk, s.namespace, name)
 	}
 	if err := validateHostDevices(s.hostDevices, rows); err != nil {
-		return err
+		return vmStorageReport{}, err
 	}
 	csi := csiLevel{client: s.client.StorageV1(), events: s.client.CoreV1().Events(s.namespace)}
 	csi.readAttachments(cmd, vmi, rows)
 	sort.Slice(rows, func(i, j int) bool { return rows[i].name < rows[j].name })
 
+	return vmStorageReport{name, configuration, phase, nodeName, vmi, rows, csi}, nil
+}
+
+func (s *storageCommand) printVMStorage(cmd *cobra.Command, report vmStorageReport, snapshot *diskSnapshot) error {
+	name, configuration, phase, nodeName := report.name, report.configuration, report.phase, report.node
+	vmi, rows := report.vmi, report.disks
+	ctx := cmd.Context()
+	osImage, kernel := NotAvailable, NotAvailable
+	if s.details && vmi != nil && !vmi.IsFinal() && vmi.Status.NodeName != "" {
+		node, err := s.client.CoreV1().Nodes().Get(ctx, vmi.Status.NodeName, metav1.GetOptions{})
+		if err != nil {
+			cmd.PrintErrf("Warning: cannot read node %s: %v\n", vmi.Status.NodeName, err)
+		} else {
+			osImage = present(node.Status.NodeInfo.OSImage, NotReported)
+			kernel = present(node.Status.NodeInfo.KernelVersion, NotReported)
+		}
+	}
+
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-	if s.details {
+	if snapshot != nil {
+		fmt.Fprintf(w, "Disk configuration: %s\nNode OS: %s\nKernel: %s\n\n", configuration, osImage, kernel)
+	} else if s.details {
 		fmt.Fprintf(w, "VM: %s/%s\nVMI phase: %s\nDisk configuration: %s\nNode: %s\nNode OS: %s\nKernel: %s\n\n", s.namespace, name, phase, configuration, nodeName, osImage, kernel)
 	} else {
 		fmt.Fprintf(w, "VM: %s/%s (%s)\nNode: %s\n", s.namespace, name, phase, nodeName)
@@ -263,22 +310,7 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 		}
 		fmt.Fprintln(w)
 	}
-	switch {
-	case len(rows) == 0:
-		fmt.Fprintln(w, "No disks configured.")
-	case s.details:
-		fmt.Fprintln(w, "DISK\tSOURCE\tPVC\tSTORAGE CLASS\tPVC CAPACITY\tPV\tCSI DRIVER\tPVC STATUS\tPV STATUS\tCSI ATTACHMENT")
-		for _, row := range rows {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.name, row.source, row.pvc, present(row.storageClass, "-"), present(row.pvcCapacity, "-"), row.pv, row.driver, row.pvcStatus, row.pvStatus, row.attachment)
-		}
-		printHostStorage(w, rows)
-		printStorageProvider(w, rows)
-	default:
-		fmt.Fprintln(w, "DISK\tSOURCE\tPVC\tPVC STATUS\tPV STATUS\tCSI ATTACHMENT")
-		for _, row := range rows {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", row.name, row.source, row.pvc, row.pvcStatus, row.pvStatus, row.attachment)
-		}
-	}
+	printVMDisks(w, rows, s.details)
 	if err := w.Flush(); err != nil {
 		return err
 	}
@@ -286,11 +318,15 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	if s.disk == "" && vmi != nil && !vmi.IsFinal() {
 		activePods = vmi.Status.ActivePods
 	}
-	if err := csi.printVolumeWarnings(cmd, rows, activePods, s.disk != "" && !s.details); err != nil {
+	if err := report.csi.printVolumeWarnings(cmd, rows, activePods, s.disk != "" && !s.details); err != nil {
 		return err
 	}
 	if s.disk == "" && !s.details {
 		return nil
+	}
+	if snapshot != nil {
+		host := hostLevel{source: snapshot.source, devices: s.hostDevices}
+		return s.printScreenDetails(cmd, report, host, snapshot.metrics)
 	}
 	var source *prometheusSource
 	if s.details || s.prometheusURL != "" {
@@ -311,6 +347,25 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 		return err
 	}
 	return guestLevel{source: source, client: s.client}.print(cmd, vmi, s.disk)
+}
+
+func printVMDisks(w *tabwriter.Writer, rows []diskInfo, details bool) {
+	switch {
+	case len(rows) == 0:
+		fmt.Fprintln(w, "No disks configured.")
+	case details:
+		fmt.Fprintln(w, "DISK\tSOURCE\tPVC\tSTORAGE CLASS\tPVC CAPACITY\tPV\tCSI DRIVER\tPVC STATUS\tPV STATUS\tCSI ATTACHMENT")
+		for _, row := range rows {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", row.name, row.source, row.pvc, present(row.storageClass, "-"), present(row.pvcCapacity, "-"), row.pv, row.driver, row.pvcStatus, row.pvStatus, row.attachment)
+		}
+		printHostStorage(w, rows)
+		printStorageProvider(w, rows)
+	default:
+		fmt.Fprintln(w, "DISK\tSOURCE\tPVC\tPVC STATUS\tPV STATUS\tCSI ATTACHMENT")
+		for _, row := range rows {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", row.name, row.source, row.pvc, row.pvcStatus, row.pvStatus, row.attachment)
+		}
+	}
 }
 
 func (s *storageCommand) inspectDisk(cmd *cobra.Command, volume v1.Volume, currentClaim string) diskInfo {
