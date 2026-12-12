@@ -36,6 +36,7 @@ var _ = Describe("Interactive disk report", func() {
 		Expect(key).To(Equal(expected))
 	},
 		Entry("details", "d", keyDetails),
+		Entry("open the Host picker", "h", keyHost),
 		Entry("open a selected row", "\r", keyOpen),
 		Entry("return to the parent menu", "\x7f", keyBack),
 		Entry("return using the other backspace encoding", "\x08", keyBack),
@@ -126,6 +127,27 @@ var _ = Describe("Interactive disk report", func() {
 	},
 		Entry("names inserted before the selection", []string{"vm-a", "vm-b", "vm-c", "vm-d"}, "vm-d", "vm-d"),
 		Entry("selected VM was deleted", []string{"vm-a", "vm-b"}, "vm-c", "vm-a"),
+	)
+
+	scope := hostDeviceScope{node: "worker-a", vmiUID: "vmi-a", pvcUID: "pvc-a"}
+	DescribeTable("use a selected Host device only for the same running VMI, node and PVC", func(current hostDeviceScope, expected string) {
+		mapping := hostDeviceMapping{scope: scope, device: "dm-1"}
+		Expect(mapping.deviceFor(current)).To(Equal(expected))
+	},
+		Entry("same VMI on the same node", scope, "dm-1"),
+		Entry("VM migrated", hostDeviceScope{node: "worker-b", vmiUID: "vmi-a", pvcUID: "pvc-a"}, ""),
+		Entry("VM restarted", hostDeviceScope{node: "worker-a", vmiUID: "vmi-b", pvcUID: "pvc-a"}, ""),
+		Entry("disk backing was replaced", hostDeviceScope{node: "worker-a", vmiUID: "vmi-a", pvcUID: "pvc-b"}, ""),
+		Entry("VM is not running", hostDeviceScope{}, ""),
+	)
+
+	DescribeTable("confirm a device from the Host menu", func(choices []string, selected, expected string) {
+		picker := hostDevicePicker{view: diskViewport{selected: selected}, frame: diskFrame{choices: choices}}
+		Expect(picker.selectedDevice()).To(Equal(expected))
+	},
+		Entry("use the highlighted device", []string{"dm-1", "vdb"}, "vdb", "vdb"),
+		Entry("default to the first option when no device was mapped", []string{"dm-1", "vdb"}, "", "dm-1"),
+		Entry("wait for a non-empty inventory", []string{}, "", ""),
 	)
 
 	DescribeTable("label the operations and signals in the interactive summary", func(device string, rates diskRates, expected []string) {

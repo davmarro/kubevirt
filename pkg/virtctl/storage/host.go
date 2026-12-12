@@ -38,6 +38,7 @@ import (
 const (
 	hostDeviceFlag       = "host-device"
 	deviceLabel          = "device"
+	anyHostDevice        = ".+"
 	hostReads            = "node_disk_reads_completed_total"
 	hostWrites           = "node_disk_writes_completed_total"
 	hostReadTime         = "node_disk_read_time_seconds_total"
@@ -168,7 +169,7 @@ func (h hostLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, at
 		hostReads, hostWrites, hostReadTime, hostWriteTime, hostWeightedIOTime, hostReadBytes, hostWrittenBytes, hostInFlightIO,
 		hostDiscards, hostDiscardTime, hostDiscardSectors, hostFlushes, hostFlushTime, hostBusyTime,
 	} {
-		query := hostDeviceQuery(metric, devicePattern, vmi.Status.NodeName, window)
+		query := hostDeviceQuery(metric, devicePattern, vmi.Status.NodeName, window, metric != hostInFlightIO)
 		vector, err := h.source.queryVector(ctx, metric, query, at)
 		if err != nil {
 			return nil, err
@@ -203,15 +204,36 @@ func (h hostLevel) query(ctx context.Context, vmi *v1.VirtualMachineInstance, at
 	return rates, nil
 }
 
-func hostDeviceQuery(metric, devices, node string, window time.Duration) string {
+func (h hostLevel) availableDevices(ctx context.Context, node string, at time.Time) ([]string, error) {
+	// Busy time is collected on OpenShift even with the minimal monitoring profile.
+	query := hostDeviceQuery(hostBusyTime, anyHostDevice, node, monitoringMaxAge, false)
+	vector, err := h.source.queryVector(ctx, hostBusyTime, query, at)
+	if err != nil {
+		return nil, err
+	}
+	devices := map[string]struct{}{}
+	for _, sample := range vector {
+		if sample == nil {
+			continue
+		}
+		device := string(sample.Metric[deviceLabel])
+		sampleNode := string(sample.Metric[nodeLabel])
+		if device != "" && (sampleNode == "" || sampleNode == node) {
+			devices[device] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(devices)), nil
+}
+
+func hostDeviceQuery(metric, devices, node string, window time.Duration, rate bool) string {
 	byNode := fmt.Sprintf(`%s{device=~%q,node=%q}`, metric, devices, node)
 	// Exporters without a node label can be associated through their scrape pod.
 	byPod := fmt.Sprintf(`%s{device=~%q,node="",namespace!="",pod!=""}`, metric, devices)
 	query := func(selector string) string {
-		if metric == hostInFlightIO {
-			return recentSampleQuery(selector, selector, min(window, monitoringMaxAge))
+		if rate {
+			return rateQuery(selector, window)
 		}
-		return rateQuery(selector, window)
+		return recentSampleQuery(selector, selector, min(window, monitoringMaxAge))
 	}
 	return fmt.Sprintf(`(%s) or ((%s) and on (cluster,namespace,pod) kube_pod_info{node=%q})`, query(byNode), query(byPod), node)
 }

@@ -37,6 +37,7 @@ import (
 	"github.com/mattn/go-runewidth"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
@@ -60,6 +61,7 @@ type diskKey byte
 
 const (
 	keyDetails diskKey = 'd'
+	keyHost    diskKey = 'h'
 	keyQuit    diskKey = 'q'
 	keyOpen    diskKey = '\r'
 	keyBack    diskKey = 0x7f
@@ -80,7 +82,38 @@ type diskViewport struct {
 	line, column int
 }
 
+type hostDeviceScope struct {
+	node   string
+	vmiUID types.UID
+	pvcUID types.UID
+}
+
+type hostDeviceMapping struct {
+	scope  hostDeviceScope
+	device string
+}
+
+func (r vmStorageReport) hostScope() hostDeviceScope {
+	if !vmiRunningOnNode(r.vmi) {
+		return hostDeviceScope{}
+	}
+	return hostDeviceScope{node: r.node, vmiUID: r.vmi.UID, pvcUID: r.disks[0].pvcUID}
+}
+
+func (m hostDeviceMapping) deviceFor(scope hostDeviceScope) string {
+	if scope.node != "" && m.scope == scope {
+		return m.device
+	}
+	return ""
+}
+
+type hostDevicePicker struct {
+	view  diskViewport
+	frame diskFrame
+}
+
 type diskSnapshot struct {
+	device   string
 	storage  vmStorageReport
 	metrics  diskMetrics
 	source   *prometheusSource
@@ -92,6 +125,7 @@ type diskFrame struct {
 	choices  []string
 	header   []string
 	lines    []string
+	help     string
 	details  bool
 	err      error
 }
@@ -151,6 +185,8 @@ func (s *storageCommand) runStorageTUI(parent context.Context, initial storageLo
 
 	source := newPrometheusSource(s.prometheusURL, s.prometheusCA, s.client.Config)
 	var frame diskFrame
+	var picker *hostDevicePicker
+	mappings := map[storageLocation]hostDeviceMapping{}
 	var pending <-chan diskFrame
 	var cancelRequest context.CancelFunc
 	defer func() {
@@ -167,9 +203,15 @@ func (s *storageCommand) runStorageTUI(parent context.Context, initial storageLo
 		cancelRequest = cancel
 		result := make(chan diskFrame, 1)
 		pending = result
+		if picker != nil {
+			menu, node := picker.frame, frame.snapshot.storage.node
+			go func() { result <- loadHostDeviceMenu(requestContext, source, node, menu) }()
+			return
+		}
 		location, details := view.location, view.details
+		mapping := mappings[location]
 		go func() {
-			result <- s.loadStorageFrame(requestContext, initial.vm, location, source, details, snapshot)
+			result <- s.loadStorageFrame(requestContext, initial.vm, location, source, details, snapshot, mapping)
 		}()
 	}
 	request(nil)
@@ -183,7 +225,11 @@ func (s *storageCommand) runStorageTUI(parent context.Context, initial storageLo
 		if err != nil {
 			return err
 		}
-		if err := view.draw(output, frame, status, width, height, !noColor); err != nil {
+		currentView, currentFrame := &view, frame
+		if picker != nil {
+			currentView, currentFrame = &picker.view, picker.frame
+		}
+		if err := currentView.draw(output, currentFrame, status, width, height, !noColor); err != nil {
 			return err
 		}
 
@@ -192,12 +238,42 @@ func (s *storageCommand) runStorageTUI(parent context.Context, initial storageLo
 			return nil
 		case <-resizes:
 		case <-ticker.C:
-			if pending == nil {
+			if pending == nil && picker == nil {
 				request(nil)
 			}
 		case key, ok := <-keys:
 			if !ok || key == keyQuit {
 				return nil
+			}
+			if picker != nil {
+				switch key {
+				case keyBack:
+					cancelRequest()
+					pending, picker, status = nil, nil, ""
+				case keyOpen:
+					if device := picker.selectedDevice(); device != "" {
+						mappings[view.location] = hostDeviceMapping{scope: frame.snapshot.storage.hostScope(), device: device}
+						picker = nil
+						status = "Loading Host metrics…"
+						request(nil)
+					}
+				default:
+					picker.view.navigate(key, picker.frame.choices)
+				}
+				continue
+			}
+			if key == keyHost && view.location.disk != "" {
+				switch {
+				case s.prometheusURL == "":
+					status = fmt.Sprintf("Set --%s to list Host devices.", prometheusURLFlag)
+				case frame.snapshot == nil || !vmiRunningOnNode(frame.snapshot.storage.vmi):
+					status = "A running VM is required to list Host devices."
+				default:
+					picker = newHostDevicePicker(frame)
+					status = ""
+					request(nil)
+				}
+				continue
 			}
 			if view.navigate(key, frame.choices) {
 				frame = diskFrame{}
@@ -210,6 +286,14 @@ func (s *storageCommand) runStorageTUI(parent context.Context, initial storageLo
 		case next := <-pending:
 			cancelRequest()
 			pending = nil
+			if picker != nil {
+				if next.err != nil {
+					status = "Cannot list Host devices · " + next.err.Error()
+					next.lines = []string{"Host device list unavailable."}
+				}
+				picker.frame = next
+				continue
+			}
 			switch {
 			case next.err != nil:
 				if !opened && initial == view.location {
@@ -231,7 +315,43 @@ func (s *storageCommand) runStorageTUI(parent context.Context, initial storageLo
 	}
 }
 
-func (s *storageCommand) loadStorageFrame(ctx context.Context, initialVM string, location storageLocation, source *prometheusSource, details bool, snapshot *diskSnapshot) diskFrame {
+func newHostDevicePicker(frame diskFrame) *hostDevicePicker {
+	header := slices.Clone(frame.header[:2])
+	header = append(header, "Select a Host device  ·  Metrics cover the whole device")
+	if path := frame.snapshot.storage.disks[0].hostPath; path != "" {
+		header = append(header, "PV PATH  "+reportLines(path)[0])
+	}
+	return &hostDevicePicker{
+		view: diskViewport{selected: frame.snapshot.device},
+		frame: diskFrame{header: header, choices: []string{},
+			lines: []string{"Loading Host devices…"},
+			help:  "↑↓ Select   Enter Map   Backspace Cancel   q Quit"},
+	}
+}
+
+func loadHostDeviceMenu(ctx context.Context, source *prometheusSource, node string, frame diskFrame) diskFrame {
+	devices, err := (hostLevel{source: source}).availableDevices(ctx, node, time.Now())
+	frame.err = err
+	if len(devices) == 0 {
+		frame.lines = []string{"No recent node-exporter devices found on this node."}
+		return frame
+	}
+	frame.choices = devices
+	frame.lines = make([]string, len(devices))
+	for i, device := range devices {
+		frame.lines[i] = reportLines(device)[0]
+	}
+	return frame
+}
+
+func (p *hostDevicePicker) selectedDevice() string {
+	if len(p.frame.choices) == 0 {
+		return ""
+	}
+	return p.frame.choices[p.view.selectedIndex(p.frame.choices)]
+}
+
+func (s *storageCommand) loadStorageFrame(ctx context.Context, initialVM string, location storageLocation, source *prometheusSource, details bool, snapshot *diskSnapshot, mapping hostDeviceMapping) diskFrame {
 	command := *s
 	command.disk = location.disk
 	if location.vm != initialVM {
@@ -244,7 +364,7 @@ func (s *storageCommand) loadStorageFrame(ctx context.Context, initialVM string,
 		}
 	}
 	if location.disk != "" {
-		return command.loadDiskFrame(ctx, location.vm, source, details, snapshot)
+		return command.loadDiskFrame(ctx, location.vm, source, details, snapshot, mapping)
 	}
 	return command.loadMenuFrame(ctx, location.vm)
 }
@@ -296,7 +416,7 @@ func (s *storageCommand) loadMenuFrame(ctx context.Context, vm string) diskFrame
 	return diskFrame{header: header, lines: lines, choices: choices}
 }
 
-func (s *storageCommand) loadDiskFrame(ctx context.Context, vm string, source *prometheusSource, details bool, snapshot *diskSnapshot) diskFrame {
+func (s storageCommand) loadDiskFrame(ctx context.Context, vm string, source *prometheusSource, details bool, snapshot *diskSnapshot, mapping hostDeviceMapping) diskFrame {
 	cmd := &cobra.Command{}
 	cmd.SetContext(ctx)
 	var output, warnings bytes.Buffer
@@ -311,21 +431,33 @@ func (s *storageCommand) loadDiskFrame(ctx context.Context, vm string, source *p
 		if s.prometheusURL != "" {
 			monitoring = source
 		}
+		if mapping.device != "" {
+			s.hostDevices = nil
+			if device := mapping.deviceFor(report.hostScope()); device != "" {
+				s.hostDevices = map[string]string{s.disk: device}
+			} else {
+				cmd.PrintErrln("Warning: select the Host device again after the VM, node or volume changed.")
+			}
+		}
 		domain := domainLevel{source: monitoring, disk: s.disk}
 		host := hostLevel{source: monitoring, devices: s.hostDevices}
 		metrics, err := readDiskMetrics(cmd, report.vmi, report.disks[0], domain, host)
 		if err != nil {
 			return diskFrame{err: err}
 		}
-		snapshot = &diskSnapshot{storage: report, metrics: metrics, source: source, warnings: warnings.String()}
+		snapshot = &diskSnapshot{device: s.hostDevices[s.disk], storage: report, metrics: metrics, source: source, warnings: warnings.String()}
 		warnings.Reset()
+	} else {
+		s.hostDevices = nil
+		if snapshot.device != "" {
+			s.hostDevices = map[string]string{s.disk: snapshot.device}
+		}
 	}
 
 	var err error
 	if details {
-		command := *s
-		command.details = true
-		err = command.printVMStorage(cmd, snapshot.storage, snapshot)
+		s.details = true
+		err = s.printVMStorage(cmd, snapshot.storage, snapshot)
 	} else {
 		err = s.printScreenSummary(cmd, snapshot)
 	}
@@ -419,8 +551,8 @@ func readDiskKey(reader *bufio.Reader) (diskKey, error) {
 			return 0, err
 		}
 		switch key {
-		case byte(keyDetails):
-			return keyDetails, nil
+		case byte(keyDetails), byte(keyHost):
+			return diskKey(key), nil
 		case '\r', '\n':
 			return keyOpen, nil
 		case 0x08, byte(keyBack):
@@ -563,12 +695,14 @@ func (v *diskViewport) draw(output io.Writer, frame diskFrame, status string, wi
 		line := reportLines(status)[0]
 		screen.WriteString(runewidth.Truncate(line, width, "") + "\r\n")
 	}
-	help := "d Details   ↑↓ Scroll   ←→ Pan   Backspace Back   q Quit"
+	help := "d Details   h Host device   ↑↓ Scroll   ←→ Pan   Backspace Back   q Quit"
 	switch {
+	case frame.help != "":
+		help = frame.help
 	case frame.choices != nil:
 		help = "↑↓ Select   Enter Open   Backspace Back   q Quit"
 	case frame.details:
-		help = "d Summary   ↑↓ Scroll   ←→ Pan   Backspace Back   q Quit"
+		help = "d Summary   h Host device   ↑↓ Scroll   ←→ Pan   Backspace Back   q Quit"
 	}
 	screen.WriteString(runewidth.Truncate(help, width, ""))
 	_, err := io.WriteString(output, screen.String())

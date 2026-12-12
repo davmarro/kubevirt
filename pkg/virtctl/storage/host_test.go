@@ -19,7 +19,11 @@
 package storage
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -35,6 +39,13 @@ func hostTestSample(value float64) *model.Sample {
 		Value:     model.SampleValue(value),
 		Timestamp: model.Now(),
 	}
+}
+
+func hostInventorySample(device, node string) *model.Sample {
+	sample := hostTestSample(1)
+	sample.Metric[deviceLabel] = model.LabelValue(device)
+	sample.Metric[nodeLabel] = model.LabelValue(node)
+	return sample
 }
 
 func expectedHostTables(read, write, total, activity, discard, flush string) string {
@@ -58,6 +69,38 @@ func expectedHostTables(read, write, total, activity, discard, flush string) str
 
 var _ = Describe("Host device metrics", func() {
 	BeforeEach(mockStorageClient)
+
+	DescribeTable("discover recent node-exporter devices on the selected node", func(vector model.Vector, unavailable bool, expected []string) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer GinkgoRecover()
+			Expect(r.ParseForm()).To(Succeed())
+			query := r.Form.Get("query")
+			Expect(query).To(ContainSubstring(`node_disk_io_time_seconds_total{device=~".+",node="worker-a"}`))
+			Expect(query).To(ContainSubstring(`kube_pod_info{node="worker-a"}`))
+			Expect(query).To(ContainSubstring("present_over_time"))
+			if unavailable {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			writeVector(w, vector)
+		}))
+		defer server.Close()
+		devices, err := (hostLevel{source: testPrometheusSource(server.URL)}).availableDevices(context.Background(), "worker-a", time.Now())
+		if unavailable {
+			Expect(err).To(MatchError(ContainSubstring(hostBusyTime)))
+			Expect(devices).To(BeEmpty())
+		} else {
+			Expect(err).NotTo(HaveOccurred())
+			Expect(devices).To(Equal(expected))
+		}
+	},
+		Entry("sort names, combine duplicate series, and exclude other nodes", model.Vector{
+			hostInventorySample("vdb", "worker-a"), hostInventorySample("dm-1", ""), hostInventorySample("dm-1", "worker-a"),
+			hostInventorySample("vdc", "worker-b"), hostInventorySample("", "worker-a"),
+		}, false, []string{"dm-1", "vdb"}),
+		Entry("no recent devices", model.Vector{}, false, []string(nil)),
+		Entry("Prometheus unavailable", model.Vector{}, true, nil),
+	)
 
 	unavailableHostReport := expectedHostTables(
 		"unavailable unavailable unavailable unavailable",
