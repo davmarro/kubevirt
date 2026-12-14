@@ -99,13 +99,9 @@ func writeDomainPerformance(out io.Writer, disks []diskInfo, performance domainP
 	// Accumulated I/O seconds per second give a completion-based estimate of queue depth.
 	fmt.Fprintln(w, "\nEstimated average queue depth (I/O):\nDISK\tREAD\tWRITE\tTOTAL")
 	for _, disk := range disks {
-		metrics := rates[disk.name]
-		read, hasRead := metrics[ReadTimesSeconds]
-		write, hasWrite := metrics[WriteTimesSeconds]
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", disk.name,
-			formatRate(read, hasRead), formatRate(write, hasWrite), formatRate(read+write, hasRead && hasWrite))
+		fmt.Fprintf(w, "%s\t%s\n", disk.name, strings.Join(domainQueueDepth(rates[disk.name]), "\t"))
 	}
-	printLatencyDistribution(w, disks, performance.distributions)
+	printLatencyDistribution(w, disks, performance.distributions, false)
 	return w.Flush()
 }
 
@@ -185,32 +181,23 @@ func (d domainLevel) addRates(rates domainRates, vector model.Vector, metric str
 	return nil
 }
 
-func diskPerformance(disk string, rates diskRates) (readWrite [][]string, flush []string) {
-	readOps, hasReadOps := rates[IOPSRead]
-	writeOps, hasWriteOps := rates[IOPSWrite]
-	readBytes, hasReadBytes := rates[ReadTrafficBytes]
-	writeBytes, hasWriteBytes := rates[WriteTrafficBytes]
-	readSeconds, hasReadSeconds := rates[ReadTimesSeconds]
-	writeSeconds, hasWriteSeconds := rates[WriteTimesSeconds]
-	flushOps, hasFlushOps := rates[FlushRequests]
-	flushSeconds, hasFlushSeconds := rates[FlushTimesSeconds]
+func domainReadWrite(rates diskRates) []ioReadWriteRow {
+	return readWriteRows(rates, ioMetricKeys{IOPSRead, ReadTrafficBytes, ReadTimesSeconds}, ioMetricKeys{IOPSWrite, WriteTrafficBytes, WriteTimesSeconds})
+}
 
-	totalOps, hasTotalOps := readOps+writeOps, hasReadOps && hasWriteOps
-	return [][]string{
-		{disk, "read",
-			formatRate(readOps, hasReadOps), formatRate(readBytes/bytesPerMiB, hasReadBytes),
-			formatPerOperation(readBytes, readOps, 1.0/bytesPerKiB, hasReadBytes && hasReadOps),
-			formatPerOperation(readSeconds, readOps, millisecondsPerSecond, hasReadSeconds && hasReadOps),
-		},
-		{"", "write",
-			formatRate(writeOps, hasWriteOps), formatRate(writeBytes/bytesPerMiB, hasWriteBytes),
-			formatPerOperation(writeBytes, writeOps, 1.0/bytesPerKiB, hasWriteBytes && hasWriteOps),
-			formatPerOperation(writeSeconds, writeOps, millisecondsPerSecond, hasWriteSeconds && hasWriteOps),
-		},
-		{"", "total", formatRate(totalOps, hasTotalOps), "", "",
-			formatPerOperation(readSeconds+writeSeconds, totalOps, millisecondsPerSecond, hasReadSeconds && hasWriteSeconds && hasTotalOps),
-		},
-	}, []string{disk, formatRate(flushOps, hasFlushOps),
-		formatPerOperation(flushSeconds, flushOps, millisecondsPerSecond, hasFlushSeconds && hasFlushOps),
+func domainQueueDepth(rates diskRates) []string {
+	read, hasRead := rates[ReadTimesSeconds]
+	write, hasWrite := rates[WriteTimesSeconds]
+	return []string{formatRate(read, hasRead), formatRate(write, hasWrite), formatRate(read+write, hasRead && hasWrite)}
+}
+
+func diskPerformance(disk string, rates diskRates) (readWrite [][]string, flush []string) {
+	for i, row := range domainReadWrite(rates) {
+		columns := []string{"", row.operation}
+		if i == 0 {
+			columns[0] = disk
+		}
+		readWrite = append(readWrite, append(columns, row.values()...))
 	}
+	return readWrite, append([]string{disk}, operationMetrics(rates, FlushRequests, FlushTimesSeconds)...)
 }

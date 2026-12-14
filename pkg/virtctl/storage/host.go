@@ -238,52 +238,37 @@ func hostDeviceQuery(metric, devices, node string, window time.Duration, rate bo
 	return fmt.Sprintf(`(%s) or ((%s) and on (cluster,namespace,pod) kube_pod_info{node=%q})`, query(byNode), query(byPod), node)
 }
 
-func (r *hostDeviceReport) addDisk(disk, device string, rates diskRates, window time.Duration) {
-	reads, hasReads := rates[hostReads]
-	writes, hasWrites := rates[hostWrites]
-	readBytes, hasReadBytes := rates[hostReadBytes]
-	writtenBytes, hasWrittenBytes := rates[hostWrittenBytes]
-	readTime, hasReadTime := rates[hostReadTime]
-	writeTime, hasWriteTime := rates[hostWriteTime]
+func hostReadWrite(rates diskRates) []ioReadWriteRow {
+	return readWriteRows(rates, ioMetricKeys{hostReads, hostReadBytes, hostReadTime}, ioMetricKeys{hostWrites, hostWrittenBytes, hostWriteTime})
+}
+
+func hostActivity(rates diskRates) []string {
 	queueDepth, hasQueueDepth := rates[hostWeightedIOTime]
 	busyTime, hasBusyTime := rates[hostBusyTime]
-	discards, hasDiscards := rates[hostDiscards]
-	discardTime, hasDiscardTime := rates[hostDiscardTime]
-	discardSectors, hasDiscardSectors := rates[hostDiscardSectors]
-	flushes, hasFlushes := rates[hostFlushes]
-	flushTime, hasFlushTime := rates[hostFlushTime]
-	total, hasTotal := reads+writes, hasReads && hasWrites
 	inFlight := Unavailable
 	if operations, available := rates[hostInFlightIO]; available {
 		inFlight = fmt.Sprintf("%.0f", operations)
 	}
-	r.readWrite = append(r.readWrite,
-		[]string{disk, device, "read",
-			formatRate(reads, hasReads), formatRate(readBytes/bytesPerMiB, hasReadBytes),
-			formatPerOperation(readBytes, reads, 1.0/bytesPerKiB, hasReadBytes && hasReads),
-			formatPerOperation(readTime, reads, millisecondsPerSecond, hasReadTime && hasReads),
-		},
-		[]string{"", "", "write",
-			formatRate(writes, hasWrites), formatRate(writtenBytes/bytesPerMiB, hasWrittenBytes),
-			formatPerOperation(writtenBytes, writes, 1.0/bytesPerKiB, hasWrittenBytes && hasWrites),
-			formatPerOperation(writeTime, writes, millisecondsPerSecond, hasWriteTime && hasWrites),
-		},
-		[]string{"", "", "total", formatRate(total, hasTotal), "", "",
-			formatPerOperation(readTime+writeTime, total, millisecondsPerSecond, hasReadTime && hasWriteTime && hasTotal),
-		},
-	)
-	r.activity = append(r.activity, []string{disk, device, inFlight,
-		formatRate(queueDepth, hasQueueDepth), formatRate(busyTime*100, hasBusyTime),
-	})
-	r.discardFlush = append(r.discardFlush,
-		[]string{disk, device, "discard", formatRate(discards, hasDiscards),
-			formatPerOperation(discardTime, discards, millisecondsPerSecond, hasDiscardTime && hasDiscards),
-			formatRate(discardSectors*window.Seconds()*diskStatsSectorBytes/bytesPerMiB, hasDiscardSectors),
-		},
-		[]string{"", "", "flush", formatRate(flushes, hasFlushes),
-			formatPerOperation(flushTime, flushes, millisecondsPerSecond, hasFlushTime && hasFlushes), "",
-		},
-	)
+	return []string{inFlight, formatRate(queueDepth, hasQueueDepth), formatRate(busyTime*100, hasBusyTime)}
+}
+
+func hostDiscardedMiB(rates diskRates, window time.Duration) string {
+	sectors, available := rates[hostDiscardSectors]
+	return formatRate(sectors*window.Seconds()*diskStatsSectorBytes/bytesPerMiB, available)
+}
+
+func (r *hostDeviceReport) addDisk(disk, device string, rates diskRates, window time.Duration) {
+	for i, row := range hostReadWrite(rates) {
+		columns := []string{"", "", row.operation}
+		if i == 0 {
+			columns[0], columns[1] = disk, device
+		}
+		r.readWrite = append(r.readWrite, append(columns, row.values()...))
+	}
+	r.activity = append(r.activity, append([]string{disk, device}, hostActivity(rates)...))
+	discard := append([]string{disk, device, "discard"}, operationMetrics(rates, hostDiscards, hostDiscardTime)...)
+	flush := append([]string{"", "", "flush"}, operationMetrics(rates, hostFlushes, hostFlushTime)...)
+	r.discardFlush = append(r.discardFlush, append(discard, hostDiscardedMiB(rates, window)), append(flush, ""))
 }
 
 func (r hostDeviceReport) print(w io.Writer) {

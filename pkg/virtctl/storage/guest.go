@@ -54,12 +54,15 @@ type guestFilesystem struct {
 }
 
 func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disk string) error {
+	return g.printAt(cmd, vmi, disk, time.Now(), false)
+}
+
+func (g guestLevel) printAt(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disk string, at time.Time, screen bool) error {
 	if !vmiRunningOnNode(vmi) {
 		cmd.Println("\nGuest filesystems: unavailable (VMI is not running on a node).")
 		return nil
 	}
 	agentStatus := guestAgentStatus(vmi)
-	at := time.Now()
 	filesystems, err := g.query(cmd.Context(), vmi, at)
 	if err != nil {
 		if cmd.Context().Err() != nil {
@@ -80,7 +83,10 @@ func (g guestLevel) print(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, di
 		cmd.PrintErrf("Warning: cannot map guest filesystems to disks: %v\n", err)
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-	fmt.Fprintf(w, "\nGuest filesystems (Prometheus, evaluated at %s):\nGuest agent: %s\n", at.UTC().Format(time.RFC3339), agentStatus)
+	if !screen {
+		fmt.Fprintf(w, "\nGuest filesystems (Prometheus, evaluated at %s):\n", at.UTC().Format(time.RFC3339))
+	}
+	fmt.Fprintf(w, "Guest agent: %s\n", agentStatus)
 	ordered := slices.SortedFunc(maps.Values(filesystems), func(a, b guestFilesystem) int {
 		if a.mount == b.mount {
 			return strings.Compare(a.device, b.device)

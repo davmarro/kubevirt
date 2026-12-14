@@ -67,7 +67,7 @@ var _ = Describe("Storage inspection summary", func() {
 		Entry("compares read and flush latency and reports the slowest populated bucket", func(f *fixture) {
 			f.rates["data"] = diskRates{IOPSRead: 4, ReadTrafficBytes: 2 * bytesPerMiB, ReadTimesSeconds: .02, FlushRequests: 1, FlushTimesSeconds: .05}
 			f.hostVectors = map[string]model.Vector{
-				hostReads: {hostTestSample(8)}, hostReadTime: {hostTestSample(.016)},
+				hostReads: {hostTestSample(8)}, hostReadBytes: {hostTestSample(4 * bytesPerMiB)}, hostReadTime: {hostTestSample(.016)},
 				hostFlushes: {hostTestSample(.5)}, hostFlushTime: {hostTestSample(.01)},
 				hostWeightedIOTime: {hostTestSample(.25)},
 			}
@@ -82,9 +82,9 @@ var _ = Describe("Storage inspection summary", func() {
 		}, true, []string{
 			"DISK SOURCE PVC PVC STATUS PV STATUS CSI ATTACHMENT",
 			"data PVC claim-a Bound Bound unavailable",
-			"OPERATION VM OPS/s VM MiB/s VM MEAN LATENCY ms HOST MEAN LATENCY ms",
-			"read 4.00 2.00 5.00 2.00",
-			"flush 1.00 - 50.00 20.00",
+			"OPERATION VM OPS/s VM MiB/s VM MEAN LATENCY ms HOST OPS/s HOST MiB/s HOST MEAN LATENCY ms",
+			"read 4.00 2.00 5.00 8.00 4.00 2.00",
+			"flush 1.00 - 50.00 0.50 - 20.00",
 			"HOST DEVICE HOST AVG QUEUE DEPTH VM OPERATION SLOWEST VM BUCKET ms EST. COMPLETIONS",
 			"vda (whole device) 0.25 flush (100, 500] 2.00/10.00",
 		}),
@@ -97,10 +97,10 @@ var _ = Describe("Storage inspection summary", func() {
 		}),
 		Entry("reports unavailable metrics for the requested host device", func(f *fixture) {
 			f.rates["data"] = diskRates{IOPSRead: 4, ReadTrafficBytes: bytesPerMiB, ReadTimesSeconds: .02}
-		}, true, []string{"read 4.00 1.00 5.00 unavailable", "vda (whole device) unavailable - unavailable -"}),
+		}, true, []string{"read 4.00 1.00 5.00 unavailable unavailable unavailable", "vda (whole device) unavailable - unavailable -"}),
 		Entry("shows activity on a shared device even when the VM disk is idle", func(f *fixture) {
 			f.hostVectors = map[string]model.Vector{hostReads: {hostTestSample(4)}, hostReadTime: {hostTestSample(.008)}}
-		}, true, []string{"read 0.00 0.00 - 2.00", "HOST DEVICE HOST AVG QUEUE DEPTH", "vda (whole device) unavailable"}),
+		}, true, []string{"read 0.00 0.00 - 4.00 unavailable 2.00", "HOST DEVICE HOST AVG QUEUE DEPTH", "vda (whole device) unavailable"}),
 		Entry("shows zero rates for an idle disk with available counters", func(_ *fixture) {}, false, []string{
 			"OPERATION VM OPS/s VM MiB/s VM MEAN LATENCY ms",
 			"read 0.00 0.00 -",
@@ -115,8 +115,8 @@ var _ = Describe("Storage inspection summary", func() {
 				hostWeightedIOTime: {hostTestSample(0)},
 			}
 		}, true, []string{
-			"read 0.00 0.00 - -",
-			"flush unavailable - unavailable -",
+			"read 0.00 0.00 - 0.00 unavailable -",
+			"flush unavailable - unavailable 0.00 - -",
 			"vda (whole device) 0.00",
 		}),
 		Entry("reports absent counters as unavailable", func(f *fixture) { f.rates = nil }, false,

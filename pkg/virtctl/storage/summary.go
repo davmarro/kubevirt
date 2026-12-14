@@ -29,13 +29,14 @@ import (
 )
 
 type summaryOperation struct {
-	name, vmOps, vmBytes, vmTime, hostOps, hostTime string
+	name     string
+	vm, host ioMetricKeys
 }
 
 var summaryOperations = []summaryOperation{
-	{readOperation, IOPSRead, ReadTrafficBytes, ReadTimesSeconds, hostReads, hostReadTime},
-	{writeOperation, IOPSWrite, WriteTrafficBytes, WriteTimesSeconds, hostWrites, hostWriteTime},
-	{flushOperation, FlushRequests, "", FlushTimesSeconds, hostFlushes, hostFlushTime},
+	{readOperation, ioMetricKeys{IOPSRead, ReadTrafficBytes, ReadTimesSeconds}, ioMetricKeys{hostReads, hostReadBytes, hostReadTime}},
+	{writeOperation, ioMetricKeys{IOPSWrite, WriteTrafficBytes, WriteTimesSeconds}, ioMetricKeys{hostWrites, hostWrittenBytes, hostWriteTime}},
+	{flushOperation, ioMetricKeys{ops: FlushRequests, elapsed: FlushTimesSeconds}, ioMetricKeys{ops: hostFlushes, elapsed: hostFlushTime}},
 }
 
 func printPerformanceSummary(cmd *cobra.Command, vmi *v1.VirtualMachineInstance, disk diskInfo, domain domainLevel, host hostLevel) error {
@@ -87,31 +88,27 @@ func printDiskSummary(w *tabwriter.Writer, disk, device string, domain domainPer
 	var vmActive bool
 	var slowestOperation string
 	var slowestIntervals []latencyInterval
+	noThroughput := "-"
+	if screen {
+		noThroughput = "N/A"
+	}
 	for _, op := range summaryOperations {
-		vmOps, hasVMOps := vm[op.vmOps]
-		hostOps, hasHostOps := host[op.hostOps]
+		vmOps, hasVMOps := vm[op.vm.ops]
+		hostOps, hasHostOps := host[op.host.ops]
 
 		intervals := domain.distributions[latencyDiskOperation{disk: disk, operation: op.name}]
-		vmOperationActive := vmOps > 0 || vm[op.vmBytes] > 0 || len(intervals) > 0
+		vmOperationActive := vmOps > 0 || vm[op.vm.bytes] > 0 || len(intervals) > 0
 		vmActive = vmActive || vmOperationActive
 		operationActive := vmOperationActive || hostOps > 0
 		if !operationActive && !hasVMOps && !hasHostOps {
 			continue
 		}
-		throughput := "-"
-		if screen && op.vmBytes == "" {
-			throughput = "N/A"
-		}
-		if op.vmBytes != "" {
-			bytes, hasBytes := vm[op.vmBytes]
-			throughput = formatRate(bytes/bytesPerMiB, hasBytes)
-		}
-		row := []string{op.name, formatRate(vmOps, hasVMOps), throughput, formatMeanLatency(vm, op.vmOps, op.vmTime)}
+		row := append([]string{op.name}, summaryIOValues(vm, op.vm, noThroughput)...)
 		if device != "" {
 			if screen {
 				row = append(row, "│")
 			}
-			row = append(row, formatMeanLatency(host, op.hostOps, op.hostTime))
+			row = append(row, summaryIOValues(host, op.host, noThroughput)...)
 		}
 		formatted := strings.Join(row, "\t")
 		if !operationActive {
@@ -131,15 +128,16 @@ func printDiskSummary(w *tabwriter.Writer, disk, device string, domain domainPer
 	} else {
 		columns := "OPERATION\tVM OPS/s\tVM MiB/s\tVM " + meanLatencyColumn
 		if screen {
-			columns = "OPERATION\tOPS/s\tMiB/s\tMEAN ms"
+			metricsColumns := "OPS/s\tMiB/s\t" + meanLatencyColumn
+			columns = "OPERATION\t" + metricsColumns
 			group := "\tVM disk " + disk + "\t\t"
 			if device != "" {
 				group += "\t│\tHost device " + device + " (whole device)"
-				columns += "\t│\tMEAN ms"
+				columns += "\t│\t" + metricsColumns
 			}
 			fmt.Fprintln(w, group)
 		} else if device != "" {
-			columns += "\tHOST " + meanLatencyColumn
+			columns += "\tHOST OPS/s\tHOST MiB/s\tHOST " + meanLatencyColumn
 		}
 		fmt.Fprintln(w, columns)
 		fmt.Fprintln(w, strings.Join(rows, "\n"))
@@ -174,8 +172,12 @@ func printDiskSummary(w *tabwriter.Writer, disk, device string, domain domainPer
 	}
 }
 
-func formatMeanLatency(rates diskRates, opsMetric, timeMetric string) string {
-	ops, hasOps := rates[opsMetric]
-	elapsed, hasTime := rates[timeMetric]
-	return formatPerOperation(elapsed, ops, millisecondsPerSecond, hasOps && hasTime)
+func summaryIOValues(rates diskRates, keys ioMetricKeys, noThroughput string) []string {
+	opsAndLatency := operationMetrics(rates, keys.ops, keys.elapsed)
+	throughput := noThroughput
+	if keys.bytes != "" {
+		bytes, available := rates[keys.bytes]
+		throughput = formatRate(bytes/bytesPerMiB, available)
+	}
+	return []string{opsAndLatency[0], throughput, opsAndLatency[1]}
 }

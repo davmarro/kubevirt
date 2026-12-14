@@ -44,6 +44,51 @@ const (
 
 type diskRates map[string]float64
 
+type ioMetricKeys struct {
+	ops, bytes, elapsed string
+}
+
+type ioReadWriteRow struct {
+	operation, ops, throughput, requestSize, latency string
+}
+
+func (r ioReadWriteRow) values() []string {
+	return []string{r.ops, r.throughput, r.requestSize, r.latency}
+}
+
+func readWriteRows(rates diskRates, read, write ioMetricKeys) []ioReadWriteRow {
+	readOps, hasRead := rates[read.ops]
+	writeOps, hasWrite := rates[write.ops]
+	readTime, hasReadTime := rates[read.elapsed]
+	writeTime, hasWriteTime := rates[write.elapsed]
+	total := readOps + writeOps
+	return []ioReadWriteRow{
+		readWriteRow(readOperation, rates, read),
+		readWriteRow(writeOperation, rates, write),
+		{operation: "total", ops: formatRate(total, hasRead && hasWrite),
+			latency: formatPerOperation(readTime+writeTime, total, millisecondsPerSecond, hasRead && hasWrite && hasReadTime && hasWriteTime)},
+	}
+}
+
+func readWriteRow(operation string, rates diskRates, keys ioMetricKeys) ioReadWriteRow {
+	ops, hasOps := rates[keys.ops]
+	traffic, hasTraffic := rates[keys.bytes]
+	elapsed, hasTime := rates[keys.elapsed]
+	return ioReadWriteRow{
+		operation:   operation,
+		ops:         formatRate(ops, hasOps),
+		throughput:  formatRate(traffic/bytesPerMiB, hasTraffic),
+		requestSize: formatPerOperation(traffic, ops, 1.0/bytesPerKiB, hasTraffic && hasOps),
+		latency:     formatPerOperation(elapsed, ops, millisecondsPerSecond, hasTime && hasOps),
+	}
+}
+
+func operationMetrics(rates diskRates, opsMetric, timeMetric string) []string {
+	ops, hasOps := rates[opsMetric]
+	elapsed, hasTime := rates[timeMetric]
+	return []string{formatRate(ops, hasOps), formatPerOperation(elapsed, ops, millisecondsPerSecond, hasOps && hasTime)}
+}
+
 func vmiRunningOnNode(vmi *v1.VirtualMachineInstance) bool {
 	return vmi != nil && vmi.IsRunning() && vmi.Status.NodeName != ""
 }

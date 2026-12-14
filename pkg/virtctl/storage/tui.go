@@ -79,6 +79,7 @@ type diskViewport struct {
 	location     storageLocation
 	selected     string
 	details      bool
+	tab          int
 	line, column int
 }
 
@@ -125,6 +126,7 @@ type diskFrame struct {
 	choices  []string
 	header   []string
 	lines    []string
+	tabs     [][]string
 	help     string
 	details  bool
 	err      error
@@ -454,26 +456,25 @@ func (s storageCommand) loadDiskFrame(ctx context.Context, vm string, source *pr
 		}
 	}
 
-	var err error
+	frame := diskFrame{snapshot: snapshot, header: s.diskScreenHeader(snapshot), details: details}
 	if details {
-		s.details = true
-		err = s.printVMStorage(cmd, snapshot.storage, snapshot)
-	} else {
-		err = s.printScreenSummary(cmd, snapshot)
+		device := "Not mapped · h Select device"
+		if snapshot.device != "" {
+			device = snapshot.device + " (whole device)"
+		}
+		frame.header = append(frame.header, "HOST     "+reportLines(device)[0])
+		frame.tabs, frame.err = s.diskDetailTabs(cmd, snapshot)
+		return frame
 	}
-	if err != nil {
+	if err := s.printScreenSummary(cmd, snapshot); err != nil {
 		return diskFrame{err: err}
 	}
 	body := output.String()
 	if messages := snapshot.warnings + warnings.String(); messages != "" {
 		body += "\n" + messages
 	}
-	return diskFrame{
-		snapshot: snapshot,
-		header:   s.diskScreenHeader(snapshot),
-		lines:    reportLines(body),
-		details:  details,
-	}
+	frame.lines = reportLines(body)
+	return frame
 }
 
 func (s *storageCommand) diskScreenHeader(snapshot *diskSnapshot) []string {
@@ -507,7 +508,7 @@ func (s *storageCommand) printScreenSummary(cmd *cobra.Command, snapshot *diskSn
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	if err := report.csi.printVolumeWarnings(cmd, report.disks, nil, true); err != nil {
+	if err := report.csi.printVolumeWarnings(cmd, report.disks, nil, volumeWarningCompact); err != nil {
 		return err
 	}
 	fmt.Fprintln(w, "\n"+ioSection)
@@ -523,32 +524,14 @@ func (s *storageCommand) printScreenSummary(cmd *cobra.Command, snapshot *diskSn
 	return w.Flush()
 }
 
-func (s *storageCommand) printScreenDetails(cmd *cobra.Command, report vmStorageReport, host hostLevel, metrics diskMetrics) error {
-	if s.prometheusURL == "" || !vmiRunningOnNode(report.vmi) {
-		if err := host.print(cmd, report.vmi, report.disks); err != nil {
-			return err
-		}
-		if err := (domainLevel{source: host.source, disk: s.disk}).print(cmd, report.vmi, report.disks); err != nil {
-			return err
-		}
-	} else {
-		if len(host.devices) > 0 {
-			if err := host.writePerformance(cmd.OutOrStdout(), report.vmi, report.disks, metrics.host, metrics.at, metrics.window); err != nil {
-				return err
-			}
-		}
-		if err := writeDomainPerformance(cmd.OutOrStdout(), report.disks, metrics.domain, metrics.at, metrics.window); err != nil {
-			return err
-		}
-	}
-	return guestLevel{source: host.source, client: s.client}.print(cmd, report.vmi, s.disk)
-}
-
 func readDiskKey(reader *bufio.Reader) (diskKey, error) {
 	for {
 		key, err := reader.ReadByte()
 		if err != nil {
 			return 0, err
+		}
+		if isDetailTabKey(diskKey(key)) {
+			return diskKey(key), nil
 		}
 		switch key {
 		case byte(keyDetails), byte(keyHost):
@@ -631,10 +614,17 @@ func (v *diskViewport) selectedIndex(choices []string) int {
 }
 
 func (v *diskViewport) move(key diskKey) {
+	if v.details && isDetailTabKey(key) {
+		tab := int(key - firstDetailTabKey)
+		if tab != v.tab {
+			v.tab, v.line, v.column = tab, 0, 0
+		}
+		return
+	}
 	switch key {
 	case keyDetails:
 		v.details = !v.details
-		v.line, v.column = 0, 0
+		v.tab, v.line, v.column = 0, 0, 0
 	case keyUp:
 		v.line = max(0, v.line-1)
 	case keyDown:
@@ -652,7 +642,12 @@ func (v *diskViewport) draw(output io.Writer, frame diskFrame, status string, wi
 	}
 	var screen strings.Builder
 	screen.WriteString(clearScreen)
-	header := frame.header[:min(len(frame.header), max(0, height-2))]
+	header, lines := frame.header, frame.lines
+	if len(frame.tabs) > 0 {
+		header = append(slices.Clone(header), detailTabBar(v.tab))
+		lines = frame.tabs[v.tab]
+	}
+	header = header[:min(len(header), max(0, height-2))]
 	bodyHeight := max(0, height-len(header)-2)
 	selected, columns := -1, width
 	if len(frame.choices) > 0 {
@@ -663,9 +658,9 @@ func (v *diskViewport) draw(output io.Writer, frame diskFrame, status string, wi
 		}
 		columns = max(0, width-2)
 	}
-	v.line = min(v.line, max(0, len(frame.lines)-bodyHeight))
+	v.line = min(v.line, max(0, len(lines)-bodyHeight))
 	maxWidth := 0
-	for _, line := range frame.lines {
+	for _, line := range lines {
 		maxWidth = max(maxWidth, runewidth.StringWidth(line))
 	}
 	v.column = min(v.column, max(0, maxWidth-columns))
@@ -674,8 +669,8 @@ func (v *diskViewport) draw(output io.Writer, frame diskFrame, status string, wi
 		screen.WriteString(runewidth.Truncate(line, width, "") + "\r\n")
 	}
 	for i := 0; i < bodyHeight; i++ {
-		if n := v.line + i; n < len(frame.lines) {
-			line := runewidth.Truncate(runewidth.TruncateLeft(frame.lines[n], v.column, ""), columns, "")
+		if n := v.line + i; n < len(lines) {
+			line := runewidth.Truncate(runewidth.TruncateLeft(lines[n], v.column, ""), columns, "")
 			switch {
 			case n == selected:
 				line = runewidth.Truncate("> "+line, width, "")
@@ -702,7 +697,7 @@ func (v *diskViewport) draw(output io.Writer, frame diskFrame, status string, wi
 	case frame.choices != nil:
 		help = "↑↓ Select   Enter Open   Backspace Back   q Quit"
 	case frame.details:
-		help = "d Summary   h Host device   ↑↓ Scroll   ←→ Pan   Backspace Back   q Quit"
+		help = "1–4 Tabs   d Summary   h Host device   ↑↓ Scroll   ←→ Pan   Backspace Back   q Quit"
 	}
 	screen.WriteString(runewidth.Truncate(help, width, ""))
 	_, err := io.WriteString(output, screen.String())
@@ -720,7 +715,7 @@ func reportLines(report string) []string {
 
 func styleDiskLine(line string) string {
 	switch {
-	case strings.HasPrefix(line, "── "):
+	case strings.HasPrefix(line, "── ") || strings.HasSuffix(line, "← slowest"):
 		return boldText + line + resetStyle
 	case strings.HasPrefix(strings.TrimSpace(line), "VM disk "):
 		vm, host, mapped := strings.Cut(line, "│")

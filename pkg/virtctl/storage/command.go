@@ -206,7 +206,7 @@ func (s *storageCommand) inspectVM(cmd *cobra.Command, name string) error {
 	if err != nil {
 		return err
 	}
-	return s.printVMStorage(cmd, report, nil)
+	return s.printVMStorage(cmd, report)
 }
 
 func (s *storageCommand) readVMStorage(cmd *cobra.Command, name string) (vmStorageReport, error) {
@@ -283,25 +283,25 @@ func (s *storageCommand) readVMStorage(cmd *cobra.Command, name string) (vmStora
 	return vmStorageReport{name, configuration, phase, nodeName, vmi, rows, csi}, nil
 }
 
-func (s *storageCommand) printVMStorage(cmd *cobra.Command, report vmStorageReport, snapshot *diskSnapshot) error {
+func (s *storageCommand) readNodeInfo(cmd *cobra.Command, vmi *v1.VirtualMachineInstance) (osImage, kernel string) {
+	if vmi == nil || vmi.IsFinal() || vmi.Status.NodeName == "" {
+		return NotAvailable, NotAvailable
+	}
+	node, err := s.client.CoreV1().Nodes().Get(cmd.Context(), vmi.Status.NodeName, metav1.GetOptions{})
+	if err != nil {
+		cmd.PrintErrf("Warning: cannot read node %s: %v\n", vmi.Status.NodeName, err)
+		return NotAvailable, NotAvailable
+	}
+	return present(node.Status.NodeInfo.OSImage, NotReported), present(node.Status.NodeInfo.KernelVersion, NotReported)
+}
+
+func (s *storageCommand) printVMStorage(cmd *cobra.Command, report vmStorageReport) error {
 	name, configuration, phase, nodeName := report.name, report.configuration, report.phase, report.node
 	vmi, rows := report.vmi, report.disks
-	ctx := cmd.Context()
-	osImage, kernel := NotAvailable, NotAvailable
-	if s.details && vmi != nil && !vmi.IsFinal() && vmi.Status.NodeName != "" {
-		node, err := s.client.CoreV1().Nodes().Get(ctx, vmi.Status.NodeName, metav1.GetOptions{})
-		if err != nil {
-			cmd.PrintErrf("Warning: cannot read node %s: %v\n", vmi.Status.NodeName, err)
-		} else {
-			osImage = present(node.Status.NodeInfo.OSImage, NotReported)
-			kernel = present(node.Status.NodeInfo.KernelVersion, NotReported)
-		}
-	}
 
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-	if snapshot != nil {
-		fmt.Fprintf(w, "Disk configuration: %s\nNode OS: %s\nKernel: %s\n\n", configuration, osImage, kernel)
-	} else if s.details {
+	if s.details {
+		osImage, kernel := s.readNodeInfo(cmd, vmi)
 		fmt.Fprintf(w, "VM: %s/%s\nVMI phase: %s\nDisk configuration: %s\nNode: %s\nNode OS: %s\nKernel: %s\n\n", s.namespace, name, phase, configuration, nodeName, osImage, kernel)
 	} else {
 		fmt.Fprintf(w, "VM: %s/%s (%s)\nNode: %s\n", s.namespace, name, phase, nodeName)
@@ -318,15 +318,15 @@ func (s *storageCommand) printVMStorage(cmd *cobra.Command, report vmStorageRepo
 	if s.disk == "" && vmi != nil && !vmi.IsFinal() {
 		activePods = vmi.Status.ActivePods
 	}
-	if err := report.csi.printVolumeWarnings(cmd, rows, activePods, s.disk != "" && !s.details); err != nil {
+	warningLayout := volumeWarningTable
+	if s.disk != "" && !s.details {
+		warningLayout = volumeWarningCompact
+	}
+	if err := report.csi.printVolumeWarnings(cmd, rows, activePods, warningLayout); err != nil {
 		return err
 	}
 	if s.disk == "" && !s.details {
 		return nil
-	}
-	if snapshot != nil {
-		host := hostLevel{source: snapshot.source, devices: s.hostDevices}
-		return s.printScreenDetails(cmd, report, host, snapshot.metrics)
 	}
 	var source *prometheusSource
 	if s.details || s.prometheusURL != "" {

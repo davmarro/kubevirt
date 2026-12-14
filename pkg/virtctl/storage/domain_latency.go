@@ -132,12 +132,22 @@ func latencyIntervals(samples model.Vector) []latencyInterval {
 	return intervals
 }
 
-func printLatencyDistribution(w io.Writer, disks []diskInfo, distributions map[latencyDiskOperation][]latencyInterval) {
+func printLatencyDistribution(w io.Writer, disks []diskInfo, distributions map[latencyDiskOperation][]latencyInterval, highlight bool) {
 	if len(distributions) == 0 {
 		fmt.Fprintln(w, "\nLatency distribution: unavailable")
 		return
 	}
-	fmt.Fprintln(w, "\nLatency distribution (estimated completions):\nDISK\tOPERATION\tLATENCY ms\tCOMPLETIONS")
+	slowest := -1.0
+	if highlight {
+		for _, intervals := range distributions {
+			if len(intervals) > 0 {
+				slowest = max(slowest, intervals[len(intervals)-1].upperBound)
+			}
+		}
+		fmt.Fprintln(w, "DISK\tOPERATION\tLATENCY ms\tEST. COMPLETIONS")
+	} else {
+		fmt.Fprintln(w, "\nLatency distribution (estimated completions):\nDISK\tOPERATION\tLATENCY ms\tCOMPLETIONS")
+	}
 	for _, disk := range disks {
 		for _, operation := range latencyOperations {
 			intervals, available := distributions[latencyDiskOperation{disk.name, operation}]
@@ -145,7 +155,11 @@ func printLatencyDistribution(w io.Writer, disks []diskInfo, distributions map[l
 				fmt.Fprintf(w, "%s\t%s\t-\t%s\n", disk.name, operation, formatRate(0, available))
 			}
 			for _, interval := range intervals {
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", disk.name, operation, interval.label, formatRate(interval.completions, true))
+				marker := ""
+				if highlight && interval.upperBound == slowest {
+					marker = "\t← slowest"
+				}
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s%s\n", disk.name, operation, interval.label, formatRate(interval.completions, true), marker)
 			}
 		}
 	}
